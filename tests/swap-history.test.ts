@@ -541,7 +541,7 @@ describe("SwapModule.getSwapHistory()", () => {
       ).rejects.toThrow("fromLedger (1500) must not be greater than toLedger (1000)");
     });
 
-    it("clamps fromLedger to 0 when currentLedger < 1000", async () => {
+    it("clamps fromLedger to the first valid ledger when currentLedger < 1000", async () => {
       jest.spyOn(client, "getCurrentLedger").mockResolvedValue(500);
 
       const getEventsSpy = mockGetEvents(client, []);
@@ -549,7 +549,7 @@ describe("SwapModule.getSwapHistory()", () => {
       await swapModule.getSwapHistory({ pairAddress: PAIR_A });
 
       expect(getEventsSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ startLedger: 0 }), // max(0, 500 - 1000) = 0
+        expect.objectContaining({ startLedger: 1 }), // ledger 0 is not valid for RPC
       );
     });
   });

@@ -69,6 +69,9 @@ export interface DecimalsResolverOptions {
    * they are evicted by the LRU policy.
    */
   ttlMs?: number;
+
+  /** Decimal precision to return when metadata is unavailable or invalid. */
+  fallbackDecimals?: number;
 }
 
 /**
@@ -88,6 +91,7 @@ export interface DecimalsResolverOptions {
 export class DecimalsResolver {
   private readonly capacity: number;
   private readonly ttlMs: number;
+  private readonly fallbackDecimals: number;
 
   /** Fast O(1) address → node lookup. */
   private readonly map: Map<string, LruNode> = new Map();
@@ -120,9 +124,20 @@ export class DecimalsResolver {
         `DecimalsResolver: ttlMs must be a non-negative integer, got ${ttl}`,
       );
     }
+    const fallbackDecimals = options.fallbackDecimals ?? FALLBACK_TOKEN_DECIMALS;
+    if (
+      !Number.isInteger(fallbackDecimals) ||
+      fallbackDecimals < 0 ||
+      fallbackDecimals > MAX_TOKEN_DECIMALS
+    ) {
+      throw new RangeError(
+        `DecimalsResolver: fallbackDecimals must be between 0 and ${MAX_TOKEN_DECIMALS}, got ${fallbackDecimals}`,
+      );
+    }
 
     this.capacity = cap;
     this.ttlMs = ttl;
+    this.fallbackDecimals = fallbackDecimals;
 
     // Build the sentinel nodes; they never hold real data.
     this.head = { key: "", value: 0, expiresAt: 0, prev: null, next: null };
@@ -169,6 +184,31 @@ export class DecimalsResolver {
     }
   }
 
+  /** Backwards-compatible method name used by the shared utility facade. */
+  resolveDecimals(client: CoralSwapClient, address: string): Promise<number> {
+    return this.resolve(client, address);
+  }
+
+  /** Resolve each distinct token address once and return its precision. */
+  async resolveMultiple(
+    client: CoralSwapClient,
+    addresses: string[],
+  ): Promise<Map<string, number>> {
+    const uniqueAddresses = new Set(addresses);
+    const entries = await Promise.all(
+      Array.from(uniqueAddresses, async (address) => [
+        address,
+        await this.resolve(client, address),
+      ] as const),
+    );
+    return new Map(entries);
+  }
+
+  /** Backwards-compatible cache clearing method name. */
+  clearCache(): void {
+    this.clear();
+  }
+
   private async fetchAndCache(
     client: CoralSwapClient,
     address: string,
@@ -182,14 +222,14 @@ export class DecimalsResolver {
         meta.decimals < 0 ||
         meta.decimals > MAX_TOKEN_DECIMALS
       ) {
-        return FALLBACK_TOKEN_DECIMALS;
+        return this.fallbackDecimals;
       }
       this.set(key, meta.decimals);
       return meta.decimals;
     } catch {
       // Standard Soroban fallback — do NOT cache the fallback so that a
       // transient RPC error does not permanently poison the entry.
-      return FALLBACK_TOKEN_DECIMALS;
+      return this.fallbackDecimals;
     }
   }
 
