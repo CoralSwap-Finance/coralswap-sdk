@@ -11,6 +11,7 @@ const PAIR = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
 function makeClient(
   reserves: { reserve0: bigint; reserve1: bigint },
   tokens: { token0: string; token1: string } = { token0: TOKEN_A, token1: TOKEN_B },
+  decimals: Record<string, number> = {},
 ): CoralSwapClient {
   return {
     pair: jest.fn().mockReturnValue({
@@ -22,6 +23,12 @@ function makeClient(
         blockTimestampLast: 0,
       }),
     }),
+    lpToken: jest.fn().mockImplementation((address: string) => ({
+      metadata: jest.fn(async () => {
+        if (decimals[address] === undefined) throw new Error('metadata unavailable');
+        return { name: 'Token', symbol: 'TKN', decimals: decimals[address] };
+      }),
+    })),
   } as unknown as CoralSwapClient;
 }
 
@@ -90,6 +97,23 @@ describe('AlertModule', () => {
       );
 
       expect(alert.currentPrice).toBe(400_000_000_000_000_000n);
+      expect(alert.triggered).toBe(true);
+    });
+
+    it('normalizes spot prices using each token\'s metadata decimals', async () => {
+      const client = makeClient(
+        { reserve0: 2_000_000n, reserve1: 6_000_000_000n },
+        { token0: TOKEN_A, token1: TOKEN_B },
+        { [TOKEN_A]: 6, [TOKEN_B]: 9 },
+      );
+      const alerts = new AlertModule(client);
+
+      const alert = await alerts.checkPriceAlert(
+        makePriceConfig({ thresholdPrice: 3_000_000_000_000_000_000n }),
+        'mixed-decimals',
+      );
+
+      expect(alert.currentPrice).toBe(3_000_000_000_000_000_000n);
       expect(alert.triggered).toBe(true);
     });
 

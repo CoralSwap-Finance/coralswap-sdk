@@ -2,7 +2,7 @@ import { CoralSwapClient } from "@/client";
 import { validateAddress } from "@/utils/validation";
 import { ValidationError } from "@/errors";
 import { EventCursor, decodeEventTopic, MIN_START_LEDGER } from "@/utils/event-cursor";
-import { DecimalsResolver } from "@/utils/decimals-resolver";
+import { FALLBACK_TOKEN_DECIMALS } from "@/utils/decimals-resolver";
 import { TreasuryModule, TreasuryModuleOptions } from "./treasury";
 import { SwapModule } from "./swap";
 
@@ -60,31 +60,16 @@ export interface GetTopTradersOptions {
 const MAX_LEADERBOARD_EVENTS = 1000;
 
 /**
- * Default capacity for the per-instance LRU decimals cache.
- *
- * 512 entries covers any realistic multi-pair scan without unbounded growth.
- * This can be overridden via {@link TreasuryModuleOptions.decimalsCacheCapacity}
- * and {@link TreasuryModuleOptions.decimalsCacheTtlMs}.
- */
-const DEFAULT_DECIMALS_CACHE_CAPACITY = 512;
-
-/**
  * Leaderboard module — ranks top LPs and traders by yield/volume.
  */
 export class LeaderboardModule extends TreasuryModule {
   private readonly leaderboardClient: CoralSwapClient;
   private readonly leaderboardStableSet: Set<string>;
-  /** LRU-bounded cache for token decimal counts. */
-  private readonly decimalsResolver: DecimalsResolver;
 
   constructor(client: CoralSwapClient, options: TreasuryModuleOptions = {}) {
     super(client, options);
     this.leaderboardClient = client;
     this.leaderboardStableSet = new Set(options.stableAddresses ?? []);
-    this.decimalsResolver = new DecimalsResolver({
-      capacity: options.decimalsCacheCapacity ?? DEFAULT_DECIMALS_CACHE_CAPACITY,
-      ttlMs: options.decimalsCacheTtlMs ?? 0,
-    });
   }
 
   /**
@@ -269,7 +254,7 @@ export class LeaderboardModule extends TreasuryModule {
     const decimalsMap = new Map<string, number>();
     await Promise.all(
       Array.from(uniqueTokens).map(async (token) => {
-        const dec = await this.decimalsResolver.resolve(this.leaderboardClient, token);
+        const dec = await this.resolveTokenDecimals(token);
         decimalsMap.set(token, dec);
       })
     );
@@ -292,8 +277,8 @@ export class LeaderboardModule extends TreasuryModule {
 
     for (const swap of swaps) {
       const trader = swap.sender;
-      const decIn = decimalsMap.get(swap.tokenIn) ?? 7;
-      const decOut = decimalsMap.get(swap.tokenOut) ?? 7;
+      const decIn = decimalsMap.get(swap.tokenIn) ?? FALLBACK_TOKEN_DECIMALS;
+      const decOut = decimalsMap.get(swap.tokenOut) ?? FALLBACK_TOKEN_DECIMALS;
 
       const priceIn = priceMap.get(swap.tokenIn) ?? 0;
       const priceOut = priceMap.get(swap.tokenOut) ?? 0;
@@ -387,10 +372,17 @@ export class LeaderboardModule extends TreasuryModule {
 
         if (reserve0 === 0n || reserve1 === 0n) continue;
 
+        const [decimals0, decimals1] = await Promise.all([
+          this.resolveTokenDecimals(token0),
+          this.resolveTokenDecimals(token1),
+        ]);
+        const amount0 = Number(reserve0) / 10 ** decimals0;
+        const amount1 = Number(reserve1) / 10 ** decimals1;
+
         if (stableSet.has(token0) && !prices.has(token1)) {
-          prices.set(token1, Number(reserve0) / Number(reserve1));
+          prices.set(token1, amount0 / amount1);
         } else if (stableSet.has(token1) && !prices.has(token0)) {
-          prices.set(token0, Number(reserve1) / Number(reserve0));
+          prices.set(token0, amount1 / amount0);
         }
       } catch {
         continue;

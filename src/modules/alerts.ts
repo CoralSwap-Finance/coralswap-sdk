@@ -35,6 +35,13 @@ import {
   validateDistinctTokens,
   validatePositiveAmount,
 } from '@/utils/validation';
+import {
+  DecimalsResolver,
+  FALLBACK_TOKEN_DECIMALS,
+  sharedDecimalsResolver,
+} from '@/utils/decimals-resolver';
+import type { DecimalsResolverOptions } from '@/utils/decimals-resolver';
+import { scaleTokenRatio } from '@/utils/token-units';
 
 const PRICE_SCALE = 1_000_000_000_000_000_000n;
 const PRICE_SCALE_SQRT = 1_000_000_000n;
@@ -121,11 +128,15 @@ type StoredAlertV2 = StoredGenericAlertV2 | StoredPriceAlertV2 | StoredILAlertV2
 export class AlertsModule {
   private readonly client: CoralSwapClient;
   private readonly oracle: OracleModule;
+  private readonly decimalsResolver: DecimalsResolver;
   private readonly rules: Map<string, AlertInstance> = new Map();
 
-  constructor(client: CoralSwapClient) {
+  constructor(client: CoralSwapClient, decimalsOptions: DecimalsResolverOptions = {}) {
     this.client = client;
     this.oracle = new OracleModule(client);
+    this.decimalsResolver = Object.keys(decimalsOptions).length > 0
+      ? new DecimalsResolver(decimalsOptions)
+      : sharedDecimalsResolver;
   }
 
   async createAlert(config: AlertConfigLegacy): Promise<string> {
@@ -248,17 +259,29 @@ export class AlertsModule {
 
   private async fetchPrice(_address: string): Promise<bigint> {
     try {
+      const pair = this.client.pair(_address);
+      const { token0, token1 } = await pair.getTokens();
+      const [decimals0, decimals1] = await Promise.all([
+        this.decimalsResolver.resolve(this.client, token0),
+        this.decimalsResolver.resolve(this.client, token1),
+      ]);
+
       // Try to use TWAP (manipulation-resistant) first
       const twap = await this.oracle.getTWAP(_address);
       if (twap) {
         // Use TWAP price0 (token1 per token0)
-        return twap.price0TWAP;
+        return scaleTokenRatio(twap.price0TWAP, 1n, decimals1, decimals0, 1n);
       }
 
       // Fallback to spot price if TWAP not yet available
-      const p = this.client.pair(_address);
-      const r = await p.getReserves();
-      return r.reserve0 === 0n || r.reserve1 === 0n ? 0n : (r.reserve1 * 10_000_000n) / r.reserve0;
+      const { reserve0, reserve1 } = await pair.getReserves();
+      return scaleTokenRatio(
+        reserve1,
+        reserve0,
+        decimals1,
+        decimals0,
+        10n ** BigInt(FALLBACK_TOKEN_DECIMALS),
+      );
     } catch {
       return 0n;
     }
@@ -292,11 +315,19 @@ export class AlertModule {
   private alertsV2: Map<string, StoredAlertV2> = new Map();
   private thresholdPriceAlerts: Map<string, ThresholdPriceAlert> = new Map();
   private oracleAddress?: string;
+  private readonly decimalsResolver: DecimalsResolver;
 
-  constructor(client: CoralSwapClient, oracleAddress?: string) {
+  constructor(
+    client: CoralSwapClient,
+    oracleAddress?: string,
+    decimalsOptions: DecimalsResolverOptions = {},
+  ) {
     this.client = client;
     this.oracle = new OracleModule(client);
     this.oracleAddress = oracleAddress;
+    this.decimalsResolver = Object.keys(decimalsOptions).length > 0
+      ? new DecimalsResolver(decimalsOptions)
+      : sharedDecimalsResolver;
   }
 
   async create(params: CreateAlertParams): Promise<AlertInstance> {
@@ -616,6 +647,10 @@ export class AlertModule {
     this.validatePairTokens(tokens, config.tokenA, config.tokenB);
 
     const isAToken0 = tokens.token0 === config.tokenA;
+    const [decimals0, decimals1] = await Promise.all([
+      this.decimalsResolver.resolve(this.client, tokens.token0),
+      this.decimalsResolver.resolve(this.client, tokens.token1),
+    ]);
     
     // Try to use TWAP (manipulation-resistant) first
     const twap = await this.oracle.getTWAP(config.pairAddress);
@@ -623,7 +658,13 @@ export class AlertModule {
 
     if (twap) {
       // TWAP is available - use it instead of spot price
-      currentPrice = isAToken0 ? twap.price0TWAP : twap.price1TWAP;
+      currentPrice = scaleTokenRatio(
+        isAToken0 ? twap.price0TWAP : twap.price1TWAP,
+        1n,
+        isAToken0 ? decimals1 : decimals0,
+        isAToken0 ? decimals0 : decimals1,
+        1n,
+      );
     } else {
       // Fallback to spot price if TWAP not yet available
       const { reserve0, reserve1 } = await pair.getReserves();
@@ -634,7 +675,13 @@ export class AlertModule {
 
       const reserveA = isAToken0 ? reserve0 : reserve1;
       const reserveB = isAToken0 ? reserve1 : reserve0;
-      currentPrice = (reserveB * PRICE_SCALE) / reserveA;
+      currentPrice = scaleTokenRatio(
+        reserveB,
+        reserveA,
+        isAToken0 ? decimals1 : decimals0,
+        isAToken0 ? decimals0 : decimals1,
+        PRICE_SCALE,
+      );
     }
 
     const priceRatio = this.computePriceRatio(currentPrice, config.referencePrice);
@@ -749,7 +796,17 @@ export class AlertModule {
       throw new InsufficientLiquidityError('Pool has no liquidity');
     }
 
-    const referencePrice = (reserve1 * PRICE_SCALE) / reserve0;
+    const [decimals0, decimals1] = await Promise.all([
+      this.decimalsResolver.resolve(this.client, tokens.token0),
+      this.decimalsResolver.resolve(this.client, tokens.token1),
+    ]);
+    const referencePrice = scaleTokenRatio(
+      reserve1,
+      reserve0,
+      decimals1,
+      decimals0,
+      PRICE_SCALE,
+    );
 
     const ilConfig: ILAlertConfig = {
       tokenA: tokens.token0,
@@ -826,12 +883,23 @@ export class AlertModule {
 
     this.validatePairTokens(tokens, tokenIn, tokenOut);
 
+    const [decimals0, decimals1] = await Promise.all([
+      this.decimalsResolver.resolve(this.client, tokens.token0),
+      this.decimalsResolver.resolve(this.client, tokens.token1),
+    ]);
+
     // Try to use TWAP (manipulation-resistant) first
     const twap = await this.oracle.getTWAP(pairAddress);
     if (twap) {
       // TWAP is available - use it instead of spot price
       const isTokenInToken0 = tokens.token0 === tokenIn;
-      return isTokenInToken0 ? twap.price0TWAP : twap.price1TWAP;
+      return scaleTokenRatio(
+        isTokenInToken0 ? twap.price0TWAP : twap.price1TWAP,
+        1n,
+        isTokenInToken0 ? decimals1 : decimals0,
+        isTokenInToken0 ? decimals0 : decimals1,
+        1n,
+      );
     }
 
     // Fallback to spot price if TWAP not yet available
@@ -846,7 +914,13 @@ export class AlertModule {
     const reserveIn = isTokenInToken0 ? reserve0 : reserve1;
     const reserveOut = isTokenInToken0 ? reserve1 : reserve0;
 
-    return (reserveOut * PRICE_SCALE) / reserveIn;
+    return scaleTokenRatio(
+      reserveOut,
+      reserveIn,
+      isTokenInToken0 ? decimals1 : decimals0,
+      isTokenInToken0 ? decimals0 : decimals1,
+      PRICE_SCALE,
+    );
   }
 
   private computePriceRatio(
@@ -1205,9 +1279,19 @@ export class AlertModule {
 
     const reserveToken = isTokenToken0 ? reserve0 : reserve1;
     const reserveQuote = isTokenToken0 ? reserve1 : reserve0;
+    const [decimalsToken, decimalsQuote] = await Promise.all([
+      this.decimalsResolver.resolve(this.client, tokenAddress),
+      this.decimalsResolver.resolve(this.client, otherToken),
+    ]);
 
     // Return price of tokenAddress in its paired token, using USD canonical scale
-    return (reserveQuote * USD_SCALE) / reserveToken;
+    return scaleTokenRatio(
+      reserveQuote,
+      reserveToken,
+      decimalsQuote,
+      decimalsToken,
+      USD_SCALE,
+    );
   }
 
   /**

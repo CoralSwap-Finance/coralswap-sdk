@@ -26,6 +26,7 @@ import {
 } from '@/types/monitoring';
 import { SyncEvent, SwapEvent } from '@/types/events';
 import { ValidationError } from '@/errors';
+import { defaultDecimalsResolver } from "@/utils/decimals";
 import { validateAddress } from '@/utils/validation';
 import { LEDGER_CLOSE_INTERVAL_SECONDS } from '@/utils/ledger';
 import { TypedEventCursor, MIN_START_LEDGER } from '@/utils/event-cursor';
@@ -33,7 +34,7 @@ import { MonitoringPeriodSchema, validateWithSchema } from '@/schemas';
 import { TreasuryModule, TreasuryModuleOptions } from '@/modules/treasury';
 import { SwapModule } from '@/modules/swap';
 
-const STROOP = 1e7;
+
 /** Cache TTL for getProtocolMetrics()/getPoolMetrics(), per acceptance criteria. */
 const METRICS_CACHE_TTL_MS = 60_000;
 /** Approximate ledger count for a 24h window, derived from the shared ledger close interval. */
@@ -270,7 +271,12 @@ export class MonitoringModule {
           activePools++;
           const price0 = priceMap.get(token0) ?? 0;
           const price1 = priceMap.get(token1) ?? 0;
-          tvlUSD += (Number(reserve0) / STROOP) * price0 + (Number(reserve1) / STROOP) * price1;
+          const [dec0, dec1] = await Promise.all([
+            defaultDecimalsResolver.resolveDecimals(this.client, token0),
+            defaultDecimalsResolver.resolveDecimals(this.client, token1),
+          ]);
+
+          tvlUSD += (Number(reserve0) / (10 ** dec0)) * price0 + (Number(reserve1) / (10 ** dec1)) * price1;
         } catch {
           // Skip pools we can't read; don't fail the whole aggregate.
         }
@@ -287,10 +293,18 @@ export class MonitoringModule {
 
     const totalSwaps24h = events.length;
     const uniqueUsers24h = new Set(events.map((e) => e.sender)).size;
-    const volume24hUSD = events.reduce((sum, e) => {
+
+    const eventDecimals = await Promise.all(
+      events.map(e => defaultDecimalsResolver.resolveDecimals(this.client, e.tokenIn))
+    );
+
+    let volume24hUSD = 0;
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i];
       const price = priceMap.get(e.tokenIn) ?? 0;
-      return sum + (Number(e.amountIn) / STROOP) * price;
-    }, 0);
+      volume24hUSD += (Number(e.amountIn) / (10 ** eventDecimals[i])) * price;
+    }
+
     const avgSwapSizeUSD = totalSwaps24h > 0 ? volume24hUSD / totalSwaps24h : 0;
 
     const result: ProtocolMetrics = {
@@ -330,7 +344,12 @@ export class MonitoringModule {
 
     const price0 = priceMap.get(token0) ?? 0;
     const price1 = priceMap.get(token1) ?? 0;
-    const tvlUSD = (Number(reserve0) / STROOP) * price0 + (Number(reserve1) / STROOP) * price1;
+    const [dec0, dec1] = await Promise.all([
+      defaultDecimalsResolver.resolveDecimals(this.client, token0),
+      defaultDecimalsResolver.resolveDecimals(this.client, token1),
+    ]);
+
+    const tvlUSD = (Number(reserve0) / (10 ** dec0)) * price0 + (Number(reserve1) / (10 ** dec1)) * price1;
 
     const { volume24hUSD, totalSwaps24h, uniqueUsers24h } = await this.fetchPairSwapTotals(
       pairAddress,
@@ -534,7 +553,7 @@ export class MonitoringModule {
     return {
       pairAddress,
       operational: true,
-      tvlUSD: reservesToUSD(reserve0, reserve1, token0, token1, priceMap),
+      tvlUSD: await this.reservesToUSD(reserve0, reserve1, token0, token1, priceMap),
       volume24hUSD,
       fees24hUSD,
       reserveRatio,
@@ -739,9 +758,9 @@ export class MonitoringModule {
 
     const previous = await this.fetchPreviousReserves(pairAddress, fromLedger, toLedger);
     return {
-      currentTvlUSD: reservesToUSD(reserve0, reserve1, token0, token1, priceMap),
+      currentTvlUSD: await this.reservesToUSD(reserve0, reserve1, token0, token1, priceMap),
       previousTvlUSD: previous
-        ? reservesToUSD(previous.reserve0, previous.reserve1, token0, token1, priceMap)
+        ? await this.reservesToUSD(previous.reserve0, previous.reserve1, token0, token1, priceMap)
         : 0,
     };
   }
@@ -798,12 +817,18 @@ export class MonitoringModule {
       previousUsers: new Set<string>(),
     };
 
+    const decimalsByToken = await defaultDecimalsResolver.resolveMultiple(
+      this.client,
+      events.map((event) => (event as SwapEvent).tokenIn),
+    );
+
     for (const event of events) {
       if (event.type !== 'swap' || event.ledger > toLedger) continue;
       const swap = event as SwapEvent;
       const price = priceMap.get(swap.tokenIn) ?? 0;
-      const volumeUSD = (Number(swap.amountIn) / STROOP) * price;
-      const feeUSD = (Number((swap.amountIn * BigInt(swap.feeBps)) / 10_000n) / STROOP) * price;
+      const divider = 10 ** (decimalsByToken.get(swap.tokenIn) ?? 7);
+      const volumeUSD = (Number(swap.amountIn) / divider) * price;
+      const feeUSD = (Number((swap.amountIn * BigInt(swap.feeBps)) / 10_000n) / divider) * price;
 
       if (swap.ledger >= currentStart) {
         activity.currentVolumeUSD += volumeUSD;
@@ -845,10 +870,15 @@ export class MonitoringModule {
 
     let volume24hUSD = 0;
     let fees24hUSD = 0;
+    const decimalsByToken = await defaultDecimalsResolver.resolveMultiple(
+      this.client,
+      events.map((event) => event.tokenIn),
+    );
     for (const event of events) {
       const price = priceMap.get(event.tokenIn) ?? 0;
-      volume24hUSD += (Number(event.amountIn) / STROOP) * price;
-      fees24hUSD += (Number((event.amountIn * BigInt(event.feeBps)) / 10_000n) / STROOP) * price;
+      const divider = 10 ** (decimalsByToken.get(event.tokenIn) ?? 7);
+      volume24hUSD += (Number(event.amountIn) / divider) * price;
+      fees24hUSD += (Number((event.amountIn * BigInt(event.feeBps)) / 10_000n) / divider) * price;
     }
 
     return {
@@ -890,7 +920,18 @@ export class MonitoringModule {
   }
 
   private async fetchLiquidityValue(_address: string): Promise<number> {
-    try { const r = await this.client.pair(_address).getReserves(); return Number(r.reserve0 + r.reserve1) / 1e7; }
+    try {
+      const pair = this.client.pair(_address);
+      const [r, { token0, token1 }] = await Promise.all([
+        pair.getReserves(),
+        pair.getTokens()
+      ]);
+      const [dec0, dec1] = await Promise.all([
+        defaultDecimalsResolver.resolveDecimals(this.client, token0),
+        defaultDecimalsResolver.resolveDecimals(this.client, token1)
+      ]);
+      return Number(r.reserve0) / (10 ** dec0) + Number(r.reserve1) / (10 ** dec1);
+    }
     catch { return 0; }
   }
 
@@ -905,8 +946,37 @@ export class MonitoringModule {
   private async fetchGasValue(): Promise<number> { return 0; }
 
   private async fetchPriceValue(_pairAddress: string): Promise<number> {
-    try { const r = await this.client.pair(_pairAddress).getReserves(); return r.reserve0 === 0n ? 0 : Number(r.reserve1) / Number(r.reserve0); }
+    try {
+      const pair = this.client.pair(_pairAddress);
+      const [{ reserve0, reserve1 }, { token0, token1 }] = await Promise.all([
+        pair.getReserves(),
+        pair.getTokens(),
+      ]);
+      if (reserve0 === 0n) return 0;
+      const [decimals0, decimals1] = await Promise.all([
+        defaultDecimalsResolver.resolveDecimals(this.client, token0),
+        defaultDecimalsResolver.resolveDecimals(this.client, token1),
+      ]);
+      return (Number(reserve1) / 10 ** decimals1) / (Number(reserve0) / 10 ** decimals0);
+    }
     catch { return 0; }
+  }
+
+  private async reservesToUSD(
+    reserve0: bigint,
+    reserve1: bigint,
+    token0: string,
+    token1: string,
+    priceMap: Map<string, number>,
+  ): Promise<number> {
+    const [decimals0, decimals1] = await Promise.all([
+      defaultDecimalsResolver.resolveDecimals(this.client, token0),
+      defaultDecimalsResolver.resolveDecimals(this.client, token1),
+    ]);
+    const price0 = priceMap.get(token0) ?? 0;
+    const price1 = priceMap.get(token1) ?? 0;
+    return (Number(reserve0) / 10 ** decimals0) * price0 +
+      (Number(reserve1) / 10 ** decimals1) * price1;
   }
 
   private async fetchPairsValue(): Promise<number> {
@@ -923,18 +993,6 @@ function periodToLedgers(period: SystemMetricsPeriod): number {
   if (period === '7d') return LEDGERS_PER_DAY * 7;
   if (period === '30d') return LEDGERS_PER_DAY * 30;
   return LEDGERS_PER_DAY;
-}
-
-function reservesToUSD(
-  reserve0: bigint,
-  reserve1: bigint,
-  token0: string,
-  token1: string,
-  priceMap: Map<string, number>,
-): number {
-  const price0 = priceMap.get(token0) ?? 0;
-  const price1 = priceMap.get(token1) ?? 0;
-  return (Number(reserve0) / STROOP) * price0 + (Number(reserve1) / STROOP) * price1;
 }
 
 /**

@@ -1,4 +1,4 @@
-import { xdr, rpc, Contract, TransactionBuilder } from "@stellar/stellar-sdk";
+import { xdr } from "@stellar/stellar-sdk";
 import { CoralSwapClient } from "@/client";
 import { FeeEstimate } from "@/types/fee";
 import {
@@ -14,8 +14,11 @@ import { validateAddress, validatePositiveAmount } from "@/utils/validation";
 import { ledgerToApproxTime, LedgerHead } from "@/utils/ledger";
 import { TypedEventCursor, MIN_START_LEDGER, MAX_EVENT_LIMIT } from "@/utils/event-cursor";
 import { SwapEvent } from "@/types/events";
-import { decodeU32 } from "@/utils/scval";
-import { getTokenDecimals, FALLBACK_TOKEN_DECIMALS } from "@/utils/token-decimals";
+import {
+  DecimalsResolver,
+  sharedDecimalsResolver,
+} from "@/utils/decimals-resolver";
+import type { DecimalsResolverOptions } from "@/utils/decimals-resolver";
 import { ValidationError } from "@/errors";
 
 /**
@@ -27,6 +30,7 @@ import { ValidationError } from "@/errors";
  */
 export class FeeModule {
   private client: CoralSwapClient;
+  private readonly decimalsResolver: DecimalsResolver;
 
   /** Default ledger window for revenue scans: 30 days of ledgers at ~5s each. */
   private static readonly DEFAULT_REVENUE_WINDOW_LEDGERS = 518_400;
@@ -34,8 +38,11 @@ export class FeeModule {
   /** Default per-request page size for the paginated event scan. */
   private static readonly DEFAULT_REVENUE_PAGE_LIMIT = 200;
 
-  constructor(client: CoralSwapClient) {
+  constructor(client: CoralSwapClient, decimalsOptions: DecimalsResolverOptions = {}) {
     this.client = client;
+    this.decimalsResolver = Object.keys(decimalsOptions).length > 0
+      ? new DecimalsResolver(decimalsOptions)
+      : sharedDecimalsResolver;
   }
 
   /**
@@ -184,7 +191,7 @@ export class FeeModule {
    * in stroop-level units (`feeStroops`), so totals remain precise even when
    * individual swaps exceed `Number.MAX_SAFE_INTEGER`. Amounts are converted
    * to display units with the **input token's own decimal precision** (the
-   * decimals are read from the token contract), never a hard-coded 10^7 —
+  * decimals are read from the token contract), never a hard-coded precision —
    * tokens with 6, 8, 18 or 0 decimals are all converted correctly.
    *
    * @param pairAddress - The address of the pair contract
@@ -356,7 +363,7 @@ export class FeeModule {
     const lpFeeShareXLM = feeRevenue.totalFeeXLM * (Number(shareScaled) / Number(SHARE_SCALE));
 
     // Implied position value: pro-rata reserves, each side converted with its
-    // own token's decimals (not a hard-coded 1e7). The ratio reuses the
+    // own token's decimals. The ratio reuses the
     // BigInt-scaled share so huge balances never round through Number().
     const [decimals0, decimals1] = await Promise.all([
       this.getTokenDecimals(token0),
@@ -478,70 +485,8 @@ export class FeeModule {
   // Revenue helpers
   // ---------------------------------------------------------------------------
 
-  /** Memoised per-token decimal precision, read once from the token contract. */
-  private decimalsCache = new Map<string, number>();
-
-  /**
-   * Read a token's decimal precision from its contract (memoised).
-   *
-   * The `decimals()` call is simulated read-only against the well-known
-   * zero-balance account, so no funds or signer are required. On any failure
-   * (unsupported token contract, RPC error) it falls back to 7 — the Stellar
-   * convention — so aggregation never throws on odd tokens.
-   *
-   * @param tokenAddress - The Soroban contract address of the token.
-   * @returns The token's decimal precision (0-18), defaulting to 7.
-   */
   private async getTokenDecimals(tokenAddress: string): Promise<number> {
-    const cached = this.decimalsCache.get(tokenAddress);
-    if (cached !== undefined) return cached;
-
-    let decimals: number | undefined;
-    try {
-      const result = await this.simulateTokenRead(new Contract(tokenAddress).call("decimals"));
-      if (result) decimals = decodeU32(result);
-    } catch {
-      // Simulation unavailable: fall through to the token metadata read.
-    }
-    if (decimals === undefined) {
-      decimals = await getTokenDecimals(this.client, tokenAddress);
-    }
-
-    const safe =
-      Number.isInteger(decimals) && decimals >= 0 && decimals <= 18
-        ? decimals
-        : FALLBACK_TOKEN_DECIMALS;
-    this.decimalsCache.set(tokenAddress, safe);
-    return safe;
-  }
-
-  /**
-   * Simulate a read-only contract call against a token contract.
-   *
-   * The well-known zero-balance account funds the simulation, so no signer
-   * is needed. No retry/circuit-breaker layer is applied: this read is
-   * best-effort (callers fall back to 7 decimals) and must not poison a
-   * shared breaker state for unrelated calls.
-   */
-  private async simulateTokenRead(op: xdr.Operation): Promise<xdr.ScVal | null> {
-    const server = this.client.server;
-
-    const account = await server.getAccount(
-      "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
-    );
-    const tx = new TransactionBuilder(account, {
-      fee: "100",
-      networkPassphrase: this.client.networkConfig.networkPassphrase,
-    })
-      .addOperation(op)
-      .setTimeout(30)
-      .build();
-
-    const sim = await server.simulateTransaction(tx);
-    if (rpc.Api.isSimulationSuccess(sim) && sim.result) {
-      return sim.result.retval;
-    }
-    return null;
+    return this.decimalsResolver.resolve(this.client, tokenAddress);
   }
 
   /** Validate the caller-supplied revenue window (ledger range / page limit). */
