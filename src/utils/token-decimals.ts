@@ -1,4 +1,10 @@
 import type { CoralSwapClient } from "@/client";
+import {
+  FALLBACK_TOKEN_DECIMALS,
+  sharedDecimalsResolver,
+} from "@/utils/decimals-resolver";
+
+export { FALLBACK_TOKEN_DECIMALS };
 
 /**
  * Decimals assumed when a token's on-chain metadata cannot be read.
@@ -6,16 +12,6 @@ import type { CoralSwapClient } from "@/client";
  * Matches the Soroban / XLM default so an unreadable token degrades to the
  * historical 7-decimal behaviour instead of failing a whole aggregation.
  */
-export const FALLBACK_TOKEN_DECIMALS = 7;
-
-/**
- * Decimals cache, keyed by token address.
- *
- * `decimals` is immutable for a given token contract, so an aggregation over
- * N events pays for exactly one metadata read per distinct token.
- */
-const decimalsCache = new Map<string, number>();
-
 /**
  * Read a SEP-41 token's `decimals` from on-chain metadata.
  *
@@ -38,19 +34,10 @@ export async function getTokenDecimals(
   client: CoralSwapClient,
   address: string,
 ): Promise<number> {
-  const cached = decimalsCache.get(address);
-  if (cached !== undefined) return cached;
-
-  try {
-    const meta = await client.lpToken(address).metadata();
-    decimalsCache.set(address, meta.decimals);
-    return meta.decimals;
-  } catch {
-    return FALLBACK_TOKEN_DECIMALS;
-  }
+  return sharedDecimalsResolver.resolve(client, address);
 }
 
 /** Drop cached metadata. Intended for tests that re-point a token address. */
 export function clearTokenDecimalsCache(): void {
-  decimalsCache.clear();
+  sharedDecimalsResolver.clear();
 }

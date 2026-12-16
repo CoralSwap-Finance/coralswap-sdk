@@ -494,6 +494,44 @@ describe("LeaderboardModule.getTopTraders()", () => {
     expect(result[0].winRate).toBe(50); // 1 win out of 2 trades
   });
 
+  it("normalizes stablecoin reserve prices across mixed token decimals", async () => {
+    jest.spyOn(client, "pair").mockImplementation((pairAddr: string): any => {
+      if (pairAddr === PAIR_1) {
+        return {
+          getTokens: jest.fn().mockResolvedValue({ token0: STABLE_ADDR, token1: TOKEN_A }),
+          getReserves: jest.fn().mockResolvedValue({ reserve0: 2_000_000n, reserve1: 6_000_000_000n }),
+        };
+      }
+      return {
+        getTokens: jest.fn().mockResolvedValue({ token0: TOKEN_A, token1: TOKEN_B }),
+        getReserves: jest.fn().mockResolvedValue({ reserve0: 1n, reserve1: 1n }),
+      };
+    });
+    jest.spyOn(client, "lpToken").mockImplementation((tokenAddr: string): any => ({
+      metadata: jest.fn().mockResolvedValue({
+        name: "Token",
+        symbol: "TKN",
+        decimals: tokenAddr === STABLE_ADDR ? 6 : tokenAddr === TOKEN_A ? 9 : 7,
+      }),
+    }));
+    getSwapHistorySpy.mockResolvedValue([{
+      txHash: "mixed-decimals",
+      amountIn: 3_000_000_000n,
+      amountOut: 1_000_000n,
+      tokenIn: TOKEN_A,
+      tokenOut: STABLE_ADDR,
+      sender: "USER_1",
+      pairAddress: PAIR_1,
+      ledger: 99000,
+      timestamp: 1234567,
+      feeBps: 30,
+    }]);
+
+    const result = await leaderboard.getTopTraders();
+
+    expect(result[0].totalVolumeUSD).toBeCloseTo(1);
+  });
+
   it("respects the limit option", async () => {
     getSwapHistorySpy.mockResolvedValue([
       { txHash: "tx1", amountIn: 1000000000n, amountOut: 900000000n, tokenIn: STABLE_ADDR, tokenOut: TOKEN_A, sender: "USER_1", pairAddress: PAIR_1, ledger: 99000, timestamp: 1234567, feeBps: 30 },

@@ -32,6 +32,12 @@ import type { CoralSwapClient } from "@/client";
 /** Default maximum number of token addresses to keep in the cache. */
 export const DEFAULT_DECIMALS_CACHE_CAPACITY = 512;
 
+/** Compatibility precision used when SEP-41 metadata cannot be read. */
+export const FALLBACK_TOKEN_DECIMALS = 7;
+
+/** Highest precision accepted for token metadata and decimal-scaled arithmetic. */
+export const MAX_TOKEN_DECIMALS = 18;
+
 /** Sentinel value: TTL disabled (entries never expire by time). */
 export const TTL_DISABLED = 0;
 
@@ -85,6 +91,9 @@ export class DecimalsResolver {
 
   /** Fast O(1) address → node lookup. */
   private readonly map: Map<string, LruNode> = new Map();
+  private readonly inFlight = new Map<string, Promise<number>>();
+  private readonly clientIds = new WeakMap<object, number>();
+  private nextClientId = 1;
 
   /**
    * Sentinel head of the doubly-linked list.
@@ -133,8 +142,8 @@ export class DecimalsResolver {
    * TTL expiry) the method fetches fresh metadata from the chain via
    * `client.lpToken(address).metadata()` and stores the result.
    *
-   * Falls back to `7` (Stellar-standard precision) when the on-chain call
-   * fails, mirroring the original leaderboard behaviour.
+  * Falls back to {@link FALLBACK_TOKEN_DECIMALS} when metadata is unavailable
+  * or invalid. Fallbacks are not cached so transient RPC errors can recover.
    *
    * @param client  - A live {@link CoralSwapClient} instance used for on-chain
    *                  metadata fetches.
@@ -142,20 +151,54 @@ export class DecimalsResolver {
    * @returns The token's decimal precision (e.g. `7`).
    */
   async resolve(client: CoralSwapClient, address: string): Promise<number> {
-    const cached = this.get(address);
+    const key = `${this.clientId(client)}:${address}`;
+    const cached = this.get(key);
     if (cached !== undefined) {
       return cached;
     }
 
+    const pending = this.inFlight.get(key);
+    if (pending) return pending;
+
+    const request = this.fetchAndCache(client, address, key);
+    this.inFlight.set(key, request);
+    try {
+      return await request;
+    } finally {
+      this.inFlight.delete(key);
+    }
+  }
+
+  private async fetchAndCache(
+    client: CoralSwapClient,
+    address: string,
+    key: string,
+  ): Promise<number> {
+
     try {
       const meta = await client.lpToken(address).metadata();
-      this.set(address, meta.decimals);
+      if (
+        !Number.isInteger(meta.decimals) ||
+        meta.decimals < 0 ||
+        meta.decimals > MAX_TOKEN_DECIMALS
+      ) {
+        return FALLBACK_TOKEN_DECIMALS;
+      }
+      this.set(key, meta.decimals);
       return meta.decimals;
     } catch {
       // Standard Soroban fallback — do NOT cache the fallback so that a
       // transient RPC error does not permanently poison the entry.
-      return 7;
+      return FALLBACK_TOKEN_DECIMALS;
     }
+  }
+
+  private clientId(client: CoralSwapClient): number {
+    const existing = this.clientIds.get(client);
+    if (existing !== undefined) return existing;
+    const id = this.nextClientId++;
+    this.clientIds.set(client, id);
+    return id;
   }
 
   /**
@@ -179,6 +222,7 @@ export class DecimalsResolver {
    */
   clear(): void {
     this.map.clear();
+    this.inFlight.clear();
     this.head.next = this.tail;
     this.tail.prev = this.head;
   }
@@ -266,3 +310,6 @@ export class DecimalsResolver {
     this.head.next = node;
   }
 }
+
+/** Process-wide bounded resolver shared by SDK module instances by default. */
+export const sharedDecimalsResolver = new DecimalsResolver();

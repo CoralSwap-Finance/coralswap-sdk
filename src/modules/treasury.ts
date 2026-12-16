@@ -1,7 +1,6 @@
 import { CoralSwapClient } from "@/client";
 import { ValidationError } from "@/errors";
 import { EventCursor, decodeEventTopic, MIN_START_LEDGER } from "@/utils/event-cursor";
-import { Contract, TransactionBuilder, scValToNative, rpc } from "@stellar/stellar-sdk";
 import {
   TreasuryBalance,
   TokenBalance,
@@ -11,6 +10,7 @@ import {
   PoolRevenue,
   RevenueData,
 } from "@/types/treasury";
+import { DecimalsResolver, sharedDecimalsResolver } from "@/utils/decimals-resolver";
 
 const LEDGERS_PER_30_DAYS = 518_400; // 30 days × 86 400 s/day ÷ 5 s/ledger
 
@@ -57,11 +57,17 @@ export interface TreasuryModuleOptions {
 export class TreasuryModule {
   private readonly client: CoralSwapClient;
   private readonly stableSet: Set<string>;
-  private readonly tokenDecimalsCache = new Map<string, number>();
+  protected readonly decimalsResolver: DecimalsResolver;
 
   constructor(client: CoralSwapClient, options: TreasuryModuleOptions = {}) {
     this.client = client;
     this.stableSet = new Set(options.stableAddresses ?? []);
+    this.decimalsResolver = options.decimalsCacheCapacity !== undefined || options.decimalsCacheTtlMs !== undefined
+      ? new DecimalsResolver({
+          capacity: options.decimalsCacheCapacity,
+          ttlMs: options.decimalsCacheTtlMs,
+        })
+      : sharedDecimalsResolver;
   }
 
   /** Expose stablecoin addresses for subclasses. */
@@ -259,7 +265,7 @@ export class TreasuryModule {
       if (!parsed) continue;
 
       const priceUSD = priceMap.get(parsed.tokenIn) ?? 0;
-      const decimals = await this.getTokenDecimals(parsed.tokenIn);
+      const decimals = await this.resolveTokenDecimals(parsed.tokenIn);
       const divider = 10 ** decimals;
       const feeUSD = (Number(parsed.feeAmount) / divider) * priceUSD;
       const volUSD = (Number(parsed.amountIn) / divider) * priceUSD;
@@ -376,41 +382,8 @@ export class TreasuryModule {
     }
   }
 
-  private async getTokenDecimals(tokenAddress: string): Promise<number> {
-    const cached = this.tokenDecimalsCache.get(tokenAddress);
-    if (cached !== undefined) return cached;
-
-    try {
-      const op = new Contract(tokenAddress).call('decimals');
-      const account = await this.client.server.getAccount(
-        'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
-      );
-      const tx = new TransactionBuilder(account, {
-        fee: '100',
-        networkPassphrase: this.client.networkConfig.networkPassphrase,
-      })
-        .addOperation(op)
-        .setTimeout(30)
-        .build();
-
-      const sim = await this.client.server.simulateTransaction(tx);
-      if (rpc.Api.isSimulationSuccess(sim) && sim.result?.retval) {
-        const decoded = scValToNative(sim.result.retval) as { u32?: number } | number | null;
-        const decimals = typeof decoded === 'object' && decoded !== null && 'u32' in decoded
-          ? Number(decoded.u32 ?? 7)
-          : typeof decoded === 'number'
-            ? decoded
-            : 7;
-        const safe = Number.isInteger(decimals) && decimals >= 0 && decimals <= 18 ? decimals : 7;
-        this.tokenDecimalsCache.set(tokenAddress, safe);
-        return safe;
-      }
-    } catch {
-      // Fall back to the Stellar-standard precision instead of hiding the error.
-    }
-
-    this.tokenDecimalsCache.set(tokenAddress, 7);
-    return 7;
+  protected async resolveTokenDecimals(tokenAddress: string): Promise<number> {
+    return this.decimalsResolver.resolve(this.client, tokenAddress);
   }
 
   private computeTrend(first: number, second: number): 'rising' | 'falling' | 'stable' {
@@ -459,10 +432,15 @@ export class TreasuryModule {
 
         if (lpBalance === 0n || totalSupply === 0n) continue;
 
+        const [decimals0, decimals1] = await Promise.all([
+          this.resolveTokenDecimals(token0),
+          this.resolveTokenDecimals(token1),
+        ]);
         const price0 = priceMap.get(token0) ?? 0;
         const price1 = priceMap.get(token1) ?? 0;
         const poolValueUSD =
-          (Number(reserve0) / 1e7) * price0 + (Number(reserve1) / 1e7) * price1;
+          (Number(reserve0) / 10 ** decimals0) * price0 +
+          (Number(reserve1) / 10 ** decimals1) * price1;
         const shareRatio = Number(lpBalance) / Number(totalSupply);
 
         holdings.push({
@@ -512,10 +490,17 @@ export class TreasuryModule {
 
         if (reserve0 === 0n || reserve1 === 0n) continue;
 
+        const [decimals0, decimals1] = await Promise.all([
+          this.resolveTokenDecimals(token0),
+          this.resolveTokenDecimals(token1),
+        ]);
+        const amount0 = Number(reserve0) / 10 ** decimals0;
+        const amount1 = Number(reserve1) / 10 ** decimals1;
+
         if (this.stableSet.has(token0) && !prices.has(token1)) {
-          prices.set(token1, Number(reserve0) / Number(reserve1));
+          prices.set(token1, amount0 / amount1);
         } else if (this.stableSet.has(token1) && !prices.has(token0)) {
-          prices.set(token0, Number(reserve1) / Number(reserve0));
+          prices.set(token0, amount1 / amount0);
         }
       } catch {
         continue;

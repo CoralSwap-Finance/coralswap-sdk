@@ -443,6 +443,13 @@ function makeSimResponse(decimals: number): Record<string, unknown> {
                     }),
                 },
                 networkConfig: { networkPassphrase: 'Test SDF Network ; September 2015' },
+                lpToken: jest.fn().mockImplementation((address: string) => ({
+                    metadata: jest.fn().mockResolvedValue({
+                        name: 'Token',
+                        symbol: 'TKN',
+                        decimals: tokenDecimals[address] ?? 7,
+                    }),
+                })),
                 getCurrentLedger: jest.fn().mockResolvedValue(CURRENT_LEDGER),
             } as unknown as CoralSwapClient;
 
@@ -573,7 +580,7 @@ function makeSimResponse(decimals: number): Record<string, unknown> {
             decimals1?: number;
             swapEvents?: Array<{ ledger: number; amountIn: bigint; feeBps: number }>;
         }): CoralSwapClient {
-            // Per-token decimals resolved from the `decimals()` call target.
+            // Per-token decimals resolved from SEP-41 metadata.
             const tokenDecimals: Record<string, number> = {
                 [TOKEN0]: opts.decimals0 ?? 7,
                 [TOKEN1]: opts.decimals1 ?? 7,
@@ -627,10 +634,15 @@ function makeSimResponse(decimals: number): Record<string, unknown> {
 
             return {
                 pair: jest.fn().mockReturnValue(pairMock),
-                lpToken: jest.fn().mockReturnValue({
+                lpToken: jest.fn().mockImplementation((address: string) => ({
                     balance: jest.fn().mockResolvedValue(opts.lpBalance),
                     totalSupply: jest.fn().mockResolvedValue(opts.totalSupply),
-                }),
+                    metadata: jest.fn().mockResolvedValue({
+                        name: 'Token',
+                        symbol: 'TKN',
+                        decimals: tokenDecimals[address] ?? 7,
+                    }),
+                })),
                 server: {
                     getEvents,
                     getLatestLedger: jest.fn().mockResolvedValue({ sequence: CURRENT_LEDGER }),

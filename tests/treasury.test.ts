@@ -25,6 +25,7 @@ interface PairSpec {
   token0?: string;
   token1?: string;
   lpSymbol?: string;
+  decimals?: number;
 }
 
 function makeMockPair(spec: PairSpec = {}) {
@@ -48,7 +49,7 @@ function makeMockLPToken(spec: PairSpec = {}) {
     metadata: jest.fn().mockResolvedValue({
       symbol: spec.lpSymbol ?? 'CORAL-LP',
       name: 'CoralSwap LP Token',
-      decimals: 7,
+      decimals: spec.decimals ?? 7,
     }),
   };
 }
@@ -296,6 +297,33 @@ describe('TreasuryModule', () => {
       // Each token priced $1: pool = $20, share 50% = $10
       expect(result.totalUSD).toBeCloseTo(10, 5);
       expect(result.tokens[0].valueUSD).toBeCloseTo(10, 5);
+    });
+
+    it('normalizes holdings and spot prices across mixed token decimals', async () => {
+      const client = createMockClient({
+        pairs: [PAIR_ADDR_1],
+        pairSpecs: {
+          [PAIR_ADDR_1]: {
+            lpAddress: LP_ADDR_1,
+            token0: STABLE_ADDR,
+            token1: TOKEN_A,
+            reserve0: 2_000_000n,
+            reserve1: 6_000_000_000n,
+          },
+        },
+        lpSpecs: {
+          [STABLE_ADDR]: { decimals: 6 },
+          [TOKEN_A]: { decimals: 9 },
+          [LP_ADDR_1]: { lpBalance: 5_000_000n, totalSupply: 10_000_000n },
+        },
+      });
+      const treasury = new TreasuryModule(client, { stableAddresses: [STABLE_ADDR] });
+
+      const prices = await treasury.getSpotPriceMap([PAIR_ADDR_1]);
+      const balance = await treasury.getTreasuryBalance();
+
+      expect(prices.get(TOKEN_A)).toBeCloseTo(1 / 3, 10);
+      expect(balance.totalUSD).toBeCloseTo(2, 10);
     });
 
     it('sets valueUSD to 0 when no stableAddresses are configured', async () => {
@@ -772,11 +800,13 @@ describe('TreasuryModule', () => {
         },
       });
 
-      // Mock simulateTransaction returning 6 decimals for validToken
-      (client.server.simulateTransaction as jest.Mock).mockResolvedValue({
-        transactionData: {},
-        result: { retval: xdr.ScVal.scvU32(6) },
-      });
+      const originalLpToken = client.lpToken.bind(client);
+      client.lpToken = jest.fn().mockImplementation((address: string) => {
+        const token = originalLpToken(address);
+        return address === validToken
+          ? { ...token, metadata: jest.fn().mockResolvedValue({ name: 'USDC', symbol: 'USDC', decimals: 6 }) }
+          : token;
+      }) as CoralSwapClient['lpToken'];
 
       const treasury = new TreasuryModule(client, { stableAddresses: [validToken] });
       const result = await treasury.getFeeRevenue({ granularity: '1d' });
@@ -784,11 +814,12 @@ describe('TreasuryModule', () => {
       expect(result.byPool.length).toBe(1);
       // For 6 decimals, divider is 10^6 = 1,000,000. 1,000,000 in with fee 3000 => 3000 / 1e6 * $1 = 0.003
       expect(result.byPool[0].revenueUSD).toBeCloseTo(0.003, 6);
-      expect(client.server.simulateTransaction).toHaveBeenCalledTimes(1);
+      expect(client.lpToken).toHaveBeenCalledWith(validToken);
 
-      // Calling again should hit tokenDecimalsCache and not trigger additional simulateTransaction calls
+      // Calling again should hit the bounded decimals cache.
+      (client.lpToken as jest.Mock).mockClear();
       await treasury.getFeeRevenue({ granularity: '1d' });
-      expect(client.server.simulateTransaction).toHaveBeenCalledTimes(1);
+      expect(client.lpToken).not.toHaveBeenCalled();
     });
 
     it('propagates RPC failures from getEvents instead of swallowing into zero', async () => {
