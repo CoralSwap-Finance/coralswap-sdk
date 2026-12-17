@@ -2,7 +2,13 @@ import { LiquidityModule } from "../src/modules/liquidity";
 import { CoralSwapClient } from "../src/client";
 import { PairClient } from "../src/contracts/pair";
 import { PRECISION } from "../src/config";
-import { ValidationError, TransactionError } from "../src/errors";
+import {
+  InsufficientLiquidityError,
+  PairNotFoundError,
+  ValidationError,
+  TransactionError,
+} from "../src/errors";
+import { rpc } from "@stellar/stellar-sdk";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -51,6 +57,18 @@ function createMockClient(
  */
 function sqrtOf(module: LiquidityModule, value: bigint): bigint {
   return (module as any).sqrt(value);
+}
+
+/** Build a mocked Soroban i128 return-value vector. */
+function i128Vec(...values: string[]) {
+  return {
+    vec: values.map((value) => ({
+      i128: () => ({
+        hi: () => ({ toString: () => "0" }),
+        lo: () => ({ toString: () => value }),
+      }),
+    })),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -136,35 +154,61 @@ describe("LiquidityModule", () => {
     // -- First liquidity provider (no existing pair) ----------------------
 
     describe("first liquidity provider (no pair exists)", () => {
-      it("returns desired amounts as-is for both tokens", async () => {
+      it("uses the caller's amountBDesired instead of assuming 1:1", async () => {
         const client = createMockClient({ pairAddress: null });
         const module = new LiquidityModule(client);
-        const amount = 1_000_000n;
 
         const quote = await module.getAddLiquidityQuote(
           TOKEN_A,
           TOKEN_B,
-          amount,
+          1_000_000n,
+          2_000_000n,
         );
 
-        expect(quote.amountA).toBe(amount);
-        expect(quote.amountB).toBe(amount);
+        expect(quote.amountA).toBe(1_000_000n);
+        expect(quote.amountB).toBe(2_000_000n);
+      });
+
+      it("requires amountBDesired when no pair exists", async () => {
+        const client = createMockClient({ pairAddress: null });
+        const module = new LiquidityModule(client);
+
+        await expect(
+          module.getAddLiquidityQuote(TOKEN_A, TOKEN_B, 1_000_000n),
+        ).rejects.toThrow(ValidationError);
+        await expect(
+          module.getAddLiquidityQuote(TOKEN_A, TOKEN_B, 1_000_000n),
+        ).rejects.toThrow("amountBDesired is required for the first liquidity deposit");
       });
 
       it("returns sqrt(amountA * amountB) - MIN_LIQUIDITY as estimated LP tokens", async () => {
         const client = createMockClient({ pairAddress: null });
         const module = new LiquidityModule(client);
-        const amount = 1_000_000n;
+        const amountA = 1_000_000n;
+        const amountB = 2_000_000n;
 
         const quote = await module.getAddLiquidityQuote(
           TOKEN_A,
           TOKEN_B,
-          amount,
+          amountA,
+          amountB,
         );
 
-        // For first LP: amountA == amountB == amount, so sqrt(amount * amount) == amount
-        const expectedLP = amount - PRECISION.MIN_LIQUIDITY;
+        const expectedLP = sqrtOf(module, amountA * amountB) - PRECISION.MIN_LIQUIDITY;
         expect(quote.estimatedLPTokens).toBe(expectedLP);
+        expect(quote.estimatedLPTokens).toBeGreaterThan(0n);
+      });
+
+      it("rejects a first deposit too small to mint LP tokens", async () => {
+        const client = createMockClient({ pairAddress: null });
+        const module = new LiquidityModule(client);
+
+        await expect(
+          module.getAddLiquidityQuote(TOKEN_A, TOKEN_B, 100n, 100n),
+        ).rejects.toThrow(ValidationError);
+        await expect(
+          module.getAddLiquidityQuote(TOKEN_A, TOKEN_B, 100n, 100n),
+        ).rejects.toThrow("First deposit is too small");
       });
 
       it("returns 100% share of pool", async () => {
@@ -175,12 +219,13 @@ describe("LiquidityModule", () => {
           TOKEN_A,
           TOKEN_B,
           1_000_000n,
+          2_000_000n,
         );
 
         expect(quote.shareOfPool).toBe(1.0);
       });
 
-      it("returns 1:1 price ratio", async () => {
+      it("returns a price ratio derived from the desired amounts", async () => {
         const client = createMockClient({ pairAddress: null });
         const module = new LiquidityModule(client);
 
@@ -188,10 +233,11 @@ describe("LiquidityModule", () => {
           TOKEN_A,
           TOKEN_B,
           1_000_000n,
+          2_000_000n,
         );
 
-        expect(quote.priceAPerB).toBe(PRECISION.PRICE_SCALE);
-        expect(quote.priceBPerA).toBe(PRECISION.PRICE_SCALE);
+        expect(quote.priceAPerB).toBe(2n * PRECISION.PRICE_SCALE);
+        expect(quote.priceBPerA).toBe(PRECISION.PRICE_SCALE / 2n);
       });
     });
 
@@ -215,6 +261,31 @@ describe("LiquidityModule", () => {
         // amountB = (100 * 2000) / 1000 = 200
         expect(quote.amountB).toBe(200n);
         expect(quote.amountA).toBe(100n);
+      });
+
+      it("caps amountA when amountBDesired is below the ratio-optimal amount", async () => {
+        // Pool 1000 A : 2000 B; 1000 A would optimally need 2000 B.
+        const client = createMockClient({
+          pairAddress: PAIR_ADDRESS,
+          reserve0: 1000n,
+          reserve1: 2000n,
+          token0: TOKEN_A,
+          token1: TOKEN_B,
+          totalSupply: 1000n,
+        });
+        const module = new LiquidityModule(client);
+
+        const quote = await module.getAddLiquidityQuote(
+          TOKEN_A,
+          TOKEN_B,
+          1000n,
+          1500n,
+        );
+
+        // B binds the deposit: amountA = (1500 * 1000) / 2000 = 750.
+        expect(quote.amountA).toBe(750n);
+        expect(quote.amountB).toBe(1500n);
+        expect(quote.estimatedLPTokens).toBe(750n);
       });
 
       it("calculates LP tokens proportionally to total supply", async () => {
@@ -372,6 +443,127 @@ describe("LiquidityModule", () => {
         expect(quote.estimatedLPTokens).toBeGreaterThan(0n);
       });
     });
+
+    // -- zod schema validation (issue #491) -------------------------------
+
+    describe("input validation via zod schemas", () => {
+      let module: LiquidityModule;
+
+      beforeEach(() => {
+        module = new LiquidityModule(createMockClient({ pairAddress: null }));
+      });
+
+      it("rejects an invalid tokenA address", async () => {
+        await expect(
+          module.getAddLiquidityQuote("invalid-address", TOKEN_B, 1000n),
+        ).rejects.toThrow("tokenA is not a valid Stellar address: invalid-address");
+      });
+
+      it("rejects an invalid tokenB address", async () => {
+        await expect(
+          module.getAddLiquidityQuote(TOKEN_A, "not-an-address", 1000n),
+        ).rejects.toThrow("tokenB is not a valid Stellar address: not-an-address");
+      });
+
+      it("rejects an empty tokenA address", async () => {
+        await expect(
+          module.getAddLiquidityQuote("", TOKEN_B, 1000n),
+        ).rejects.toThrow("tokenA must not be empty");
+      });
+
+      it("rejects identical tokens", async () => {
+        await expect(
+          module.getAddLiquidityQuote(TOKEN_A, TOKEN_A, 1000n),
+        ).rejects.toThrow("tokenIn and tokenOut must be different addresses");
+      });
+
+      it("rejects a zero amountADesired", async () => {
+        await expect(
+          module.getAddLiquidityQuote(TOKEN_A, TOKEN_B, 0n),
+        ).rejects.toThrow("amountADesired must be greater than 0, got 0");
+      });
+
+      it("rejects a negative amountADesired", async () => {
+        await expect(
+          module.getAddLiquidityQuote(TOKEN_A, TOKEN_B, -1n),
+        ).rejects.toThrow("amountADesired must be greater than 0, got -1");
+      });
+
+      it("rejects a first deposit that cannot mint a positive amount", async () => {
+        await expect(
+          module.getAddLiquidityQuote(TOKEN_A, TOKEN_B, 1n, 1n),
+        ).rejects.toThrow(ValidationError);
+      });
+    });
+
+    describe("empty existing pair", () => {
+      it("throws a typed error instead of RangeError when reserves are zero", async () => {
+        const client = createMockClient({
+          pairAddress: PAIR_ADDRESS,
+          reserve0: 0n,
+          reserve1: 0n,
+          token0: TOKEN_A,
+          token1: TOKEN_B,
+          totalSupply: 0n,
+        });
+        const module = new LiquidityModule(client);
+
+        await expect(
+          module.getAddLiquidityQuote(TOKEN_A, TOKEN_B, 1000n, 2000n),
+        ).rejects.toThrow(InsufficientLiquidityError);
+      });
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // getRemoveLiquidityQuote()
+  // -----------------------------------------------------------------------
+  describe("getRemoveLiquidityQuote()", () => {
+    const TOKEN_A = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+    const TOKEN_B = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4";
+    const PAIR_ADDRESS =
+      "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM";
+
+    function pairClient(overrides: { totalSupply?: bigint } = {}) {
+      return createMockClient({
+        pairAddress: PAIR_ADDRESS,
+        reserve0: 10_000n,
+        reserve1: 20_000n,
+        token0: TOKEN_A,
+        token1: TOKEN_B,
+        totalSupply: overrides.totalSupply ?? 5_000n,
+      });
+    }
+
+    it("returns expected amounts from reserves and LP supply", async () => {
+      const module = new LiquidityModule(pairClient());
+
+      const quote = await module.getRemoveLiquidityQuote(TOKEN_A, TOKEN_B, 500n);
+
+      expect(quote).toEqual({
+        amountA: 1_000n,
+        amountB: 2_000n,
+        liquidity: 500n,
+      });
+    });
+
+    it("throws PairNotFoundError when no pair exists", async () => {
+      const module = new LiquidityModule(
+        createMockClient({ pairAddress: null }),
+      );
+
+      await expect(
+        module.getRemoveLiquidityQuote(TOKEN_A, TOKEN_B, 500n),
+      ).rejects.toThrow(PairNotFoundError);
+    });
+
+    it("throws a typed error when LP supply is zero", async () => {
+      const module = new LiquidityModule(pairClient({ totalSupply: 0n }));
+
+      await expect(
+        module.getRemoveLiquidityQuote(TOKEN_A, TOKEN_B, 500n),
+      ).rejects.toThrow(InsufficientLiquidityError);
+    });
   });
 
   // -----------------------------------------------------------------------
@@ -468,6 +660,15 @@ describe("LiquidityModule", () => {
           data: { ledger: 12345 },
         }),
         getDeadline: jest.fn().mockReturnValue(1234567890),
+        getPairAddress: jest.fn().mockResolvedValue(null),
+        pair: jest.fn(),
+        lpToken: jest.fn(),
+        server: {
+          getTransaction: jest.fn().mockResolvedValue({
+            status: "SUCCESS",
+            returnValue: i128Vec("1000", "2000", "500"),
+          }),
+        },
       } as any;
 
       module = new LiquidityModule(mockClient);
@@ -501,9 +702,59 @@ describe("LiquidityModule", () => {
         txHash: "test-tx-hash",
         amountA: 1000n,
         amountB: 2000n,
-        liquidity: 0n,
+        liquidity: 500n,
         ledger: 12345,
       });
+    });
+
+    it("returns the transaction result amounts, not the pre-submit simulation", async () => {
+      mockClient.simulateTransaction = jest.fn().mockResolvedValue({
+        success: true,
+        returnValue: i128Vec("2500", "3600", "4200"),
+      });
+      (mockClient.server.getTransaction as jest.Mock).mockResolvedValue({
+        status: "SUCCESS",
+        returnValue: i128Vec("3000", "4000", "4500"),
+      });
+
+      const request = {
+        tokenA: TOKEN_A,
+        tokenB: TOKEN_B,
+        amountADesired: 1000n,
+        amountBDesired: 2000n,
+        amountAMin: 900n,
+        amountBMin: 1800n,
+        to: TO_ADDRESS,
+      };
+
+      const result = await module.addLiquidity(request);
+
+      expect(result).toEqual({
+        txHash: 'test-tx-hash',
+        amountA: 3000n,
+        amountB: 4000n,
+        liquidity: 4500n,
+        ledger: 12345,
+      });
+    });
+
+    it("throws when the confirmed transaction has no decodable amounts", async () => {
+      (mockClient.server.getTransaction as jest.Mock).mockResolvedValue({
+        status: "SUCCESS",
+        resultMetaXdr: {},
+      });
+
+      await expect(
+        module.addLiquidity({
+          tokenA: TOKEN_A,
+          tokenB: TOKEN_B,
+          amountADesired: 1000n,
+          amountBDesired: 2000n,
+          amountAMin: 900n,
+          amountBMin: 1800n,
+          to: TO_ADDRESS,
+        }),
+      ).rejects.toThrow(TransactionError);
     });
 
     it("uses client deadline when not provided in request", async () => {
@@ -670,6 +921,270 @@ describe("LiquidityModule", () => {
         ValidationError,
       );
     });
+
+    // -- zod schema validation (issue #491) -------------------------------
+
+    describe("input validation via zod schemas", () => {
+      const baseRequest = () => ({
+        tokenA: TOKEN_A,
+        tokenB: TOKEN_B,
+        amountADesired: 1000n,
+        amountBDesired: 2000n,
+        amountAMin: 900n,
+        amountBMin: 1800n,
+        to: TO_ADDRESS,
+      });
+
+      const rejected: Array<[string, Record<string, unknown>, string]> = [
+        [
+          "an invalid tokenA address",
+          { tokenA: "invalid-address" },
+          "tokenA is not a valid Stellar address: invalid-address",
+        ],
+        [
+          "an invalid tokenB address",
+          { tokenB: "not-an-address" },
+          "tokenB is not a valid Stellar address: not-an-address",
+        ],
+        [
+          "an invalid recipient address",
+          { to: "nope" },
+          "to is not a valid Stellar address: nope",
+        ],
+        ["an empty tokenA", { tokenA: "" }, "tokenA must not be empty"],
+        [
+          "a whitespace-only tokenB",
+          { tokenB: "   " },
+          "tokenB must not be empty",
+        ],
+        [
+          "identical tokens",
+          { tokenB: TOKEN_A },
+          "tokenIn and tokenOut must be different addresses",
+        ],
+        [
+          "a zero amountADesired",
+          { amountADesired: 0n },
+          "amountADesired must be greater than 0, got 0",
+        ],
+        [
+          "a negative amountBDesired",
+          { amountBDesired: -1n },
+          "amountBDesired must be greater than 0, got -1",
+        ],
+        [
+          "a negative amountAMin",
+          { amountAMin: -1n },
+          "amountAMin must be non-negative, got -1",
+        ],
+        [
+          "a negative amountBMin",
+          { amountBMin: -1n },
+          "amountBMin must be non-negative, got -1",
+        ],
+        [
+          "amountAMin above amountADesired",
+          { amountAMin: 1001n },
+          "amountAMin must not exceed amountADesired",
+        ],
+        [
+          "amountBMin above amountBDesired",
+          { amountBMin: 2001n },
+          "amountBMin must not exceed amountBDesired",
+        ],
+        [
+          "a non-bigint amountADesired",
+          { amountADesired: 1000 },
+          "amountADesired",
+        ],
+      ];
+
+      it.each(rejected)(
+        "rejects %s",
+        async (_label, patch, message) => {
+          await expect(
+            module.addLiquidity({ ...baseRequest(), ...patch } as any),
+          ).rejects.toThrow(ValidationError);
+          await expect(
+            module.addLiquidity({ ...baseRequest(), ...patch } as any),
+          ).rejects.toThrow(message);
+        },
+      );
+
+      it("rejects an invalid request before building the operation", async () => {
+        await expect(
+          module.addLiquidity({ ...baseRequest(), amountAMin: 5000n } as any),
+        ).rejects.toThrow(ValidationError);
+
+        expect(mockRouter.buildAddLiquidity).not.toHaveBeenCalled();
+      });
+
+      it("accepts minimums equal to the desired amounts (slippage boundary)", async () => {
+        await module.addLiquidity({
+          ...baseRequest(),
+          amountAMin: 1000n,
+          amountBMin: 2000n,
+        });
+
+        expect(mockRouter.buildAddLiquidity).toHaveBeenCalledWith(
+          TO_ADDRESS,
+          TOKEN_A,
+          TOKEN_B,
+          1000n,
+          2000n,
+          1000n,
+          2000n,
+          1234567890,
+        );
+      });
+
+      it("rejects an explicit zero minimum without allowZeroMin", async () => {
+        await expect(
+          module.addLiquidity({
+            ...baseRequest(),
+            amountAMin: 0n,
+            amountBMin: 0n,
+          }),
+        ).rejects.toThrow(ValidationError);
+        await expect(
+          module.addLiquidity({
+            ...baseRequest(),
+            amountAMin: 0n,
+            amountBMin: 0n,
+          }),
+        ).rejects.toThrow("amountAMin must be greater than 0 unless allowZeroMin is true");
+
+        expect(mockRouter.buildAddLiquidity).not.toHaveBeenCalled();
+      });
+
+      it("accepts zero minimums when allowZeroMin is set", async () => {
+        await module.addLiquidity({
+          ...baseRequest(),
+          amountAMin: 0n,
+          amountBMin: 0n,
+          allowZeroMin: true,
+        });
+
+        expect(mockRouter.buildAddLiquidity).toHaveBeenCalledWith(
+          TO_ADDRESS,
+          TOKEN_A,
+          TOKEN_B,
+          1000n,
+          2000n,
+          0n,
+          0n,
+          1234567890,
+        );
+      });
+
+      it("derives minimums from a fresh quote when only slippageBps is given", async () => {
+        (mockClient.getPairAddress as jest.Mock).mockResolvedValue(
+          "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM",
+        );
+        (mockClient.pair as jest.Mock).mockReturnValue({
+          getReserves: jest
+            .fn()
+            .mockResolvedValue({ reserve0: 10_000n, reserve1: 20_000n }),
+          getTokens: jest
+            .fn()
+            .mockResolvedValue({ token0: TOKEN_A, token1: TOKEN_B }),
+        });
+        (mockClient.lpToken as jest.Mock).mockReturnValue({
+          totalSupply: jest.fn().mockResolvedValue(5_000n),
+        });
+
+        await module.addLiquidity({
+          tokenA: TOKEN_A,
+          tokenB: TOKEN_B,
+          amountADesired: 1000n,
+          amountBDesired: 2000n,
+          slippageBps: 100,
+          to: TO_ADDRESS,
+        });
+
+        // Quote: amountA=1000, amountB=2000; 1% slippage -> 990 / 1980.
+        expect(mockRouter.buildAddLiquidity).toHaveBeenCalledWith(
+          TO_ADDRESS,
+          TOKEN_A,
+          TOKEN_B,
+          1000n,
+          2000n,
+          990n,
+          1980n,
+          1234567890,
+        );
+      });
+
+      it("derives minimums that the binding side can satisfy", async () => {
+        (mockClient.getPairAddress as jest.Mock).mockResolvedValue(
+          "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM",
+        );
+        (mockClient.pair as jest.Mock).mockReturnValue({
+          getReserves: jest
+            .fn()
+            .mockResolvedValue({ reserve0: 10_000n, reserve1: 20_000n }),
+          getTokens: jest
+            .fn()
+            .mockResolvedValue({ token0: TOKEN_A, token1: TOKEN_B }),
+        });
+        (mockClient.lpToken as jest.Mock).mockReturnValue({
+          totalSupply: jest.fn().mockResolvedValue(5_000n),
+        });
+
+        await module.addLiquidity({
+          tokenA: TOKEN_A,
+          tokenB: TOKEN_B,
+          amountADesired: 1000n,
+          amountBDesired: 1500n,
+          slippageBps: 100,
+          to: TO_ADDRESS,
+        });
+
+        // B binds: the router pulls (750, 1500); 1% slippage -> 742 / 1485.
+        expect(mockRouter.buildAddLiquidity).toHaveBeenCalledWith(
+          TO_ADDRESS,
+          TOKEN_A,
+          TOKEN_B,
+          1000n,
+          1500n,
+          742n,
+          1485n,
+          1234567890,
+        );
+      });
+
+      it("rejects a derived minimum that rounds down to zero without allowZeroMin", async () => {
+        (mockClient.getPairAddress as jest.Mock).mockResolvedValue(
+          "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM",
+        );
+        (mockClient.pair as jest.Mock).mockReturnValue({
+          getReserves: jest
+            .fn()
+            .mockResolvedValue({ reserve0: 1_000_000n, reserve1: 1_000_000n }),
+          getTokens: jest
+            .fn()
+            .mockResolvedValue({ token0: TOKEN_A, token1: TOKEN_B }),
+        });
+        (mockClient.lpToken as jest.Mock).mockReturnValue({
+          totalSupply: jest.fn().mockResolvedValue(1000n),
+        });
+
+        await expect(
+          module.addLiquidity({
+            tokenA: TOKEN_A,
+            tokenB: TOKEN_B,
+            amountADesired: 1n,
+            amountBDesired: 1n,
+            slippageBps: 5000,
+            to: TO_ADDRESS,
+          }),
+        ).rejects.toThrow(
+          "amountAMin derived from the current quote and slippageBps is 0",
+        );
+
+        expect(mockRouter.buildAddLiquidity).not.toHaveBeenCalled();
+      });
+    });
   });
 
   // -----------------------------------------------------------------------
@@ -698,6 +1213,15 @@ describe("LiquidityModule", () => {
           data: { ledger: 12345 },
         }),
         getDeadline: jest.fn().mockReturnValue(1234567890),
+        getPairAddress: jest.fn().mockResolvedValue(null),
+        pair: jest.fn(),
+        lpToken: jest.fn(),
+        server: {
+          getTransaction: jest.fn().mockResolvedValue({
+            status: "SUCCESS",
+            returnValue: i128Vec("400", "800"),
+          }),
+        },
       } as any;
 
       module = new LiquidityModule(mockClient);
@@ -729,6 +1253,36 @@ describe("LiquidityModule", () => {
         txHash: "test-tx-hash",
         amountA: 400n,
         amountB: 800n,
+        liquidity: 500n,
+        ledger: 12345,
+      });
+    });
+
+    it("returns the transaction result amounts, not the requested minimums", async () => {
+      mockClient.simulateTransaction = jest.fn().mockResolvedValue({
+        success: true,
+        returnValue: i128Vec("100", "200"),
+      });
+      (mockClient.server.getTransaction as jest.Mock).mockResolvedValue({
+        status: "SUCCESS",
+        returnValue: i128Vec("4200", "8300"),
+      });
+
+      const request = {
+        tokenA: TOKEN_A,
+        tokenB: TOKEN_B,
+        liquidity: 500n,
+        amountAMin: 400n,
+        amountBMin: 800n,
+        to: TO_ADDRESS,
+      };
+
+      const result = await module.removeLiquidity(request);
+
+      expect(result).toEqual({
+        txHash: 'test-tx-hash',
+        amountA: 4200n,
+        amountB: 8300n,
         liquidity: 500n,
         ledger: 12345,
       });
@@ -851,6 +1405,160 @@ describe("LiquidityModule", () => {
       await expect(module.removeLiquidity(request)).rejects.toThrow(
         ValidationError,
       );
+    });
+
+    // -- zod schema validation (issue #491) -------------------------------
+
+    describe("input validation via zod schemas", () => {
+      const baseRequest = () => ({
+        tokenA: TOKEN_A,
+        tokenB: TOKEN_B,
+        liquidity: 500n,
+        amountAMin: 400n,
+        amountBMin: 800n,
+        to: TO_ADDRESS,
+      });
+
+      const rejected: Array<[string, Record<string, unknown>, string]> = [
+        [
+          "an invalid tokenA address",
+          { tokenA: "invalid-address" },
+          "tokenA is not a valid Stellar address: invalid-address",
+        ],
+        [
+          "an invalid tokenB address",
+          { tokenB: "not-an-address" },
+          "tokenB is not a valid Stellar address: not-an-address",
+        ],
+        [
+          "an invalid recipient address",
+          { to: "nope" },
+          "to is not a valid Stellar address: nope",
+        ],
+        ["an empty tokenA", { tokenA: "" }, "tokenA must not be empty"],
+        [
+          "a whitespace-only tokenB",
+          { tokenB: "   " },
+          "tokenB must not be empty",
+        ],
+        [
+          "identical tokens",
+          { tokenB: TOKEN_A },
+          "tokenIn and tokenOut must be different addresses",
+        ],
+        [
+          "a zero liquidity amount",
+          { liquidity: 0n },
+          "liquidity must be greater than 0, got 0",
+        ],
+        [
+          "a negative liquidity amount",
+          { liquidity: -1n },
+          "liquidity must be greater than 0, got -1",
+        ],
+        [
+          "a negative amountAMin",
+          { amountAMin: -1n },
+          "amountAMin must be non-negative, got -1",
+        ],
+        [
+          "a negative amountBMin",
+          { amountBMin: -1n },
+          "amountBMin must be non-negative, got -1",
+        ],
+        [
+          "a non-bigint liquidity amount",
+          { liquidity: "500" },
+          "liquidity",
+        ],
+      ];
+
+      it.each(rejected)(
+        "rejects %s",
+        async (_label, patch, message) => {
+          await expect(
+            module.removeLiquidity({ ...baseRequest(), ...patch } as any),
+          ).rejects.toThrow(ValidationError);
+          await expect(
+            module.removeLiquidity({ ...baseRequest(), ...patch } as any),
+          ).rejects.toThrow(message);
+        },
+      );
+
+      it("rejects an invalid request before building the operation", async () => {
+        await expect(
+          module.removeLiquidity({ ...baseRequest(), liquidity: 0n } as any),
+        ).rejects.toThrow(ValidationError);
+
+        expect(mockRouter.buildRemoveLiquidity).not.toHaveBeenCalled();
+      });
+
+      it("rejects an explicit zero minimum without allowZeroMin", async () => {
+        await expect(
+          module.removeLiquidity({
+            ...baseRequest(),
+            amountAMin: 0n,
+            amountBMin: 0n,
+          }),
+        ).rejects.toThrow(ValidationError);
+
+        expect(mockRouter.buildRemoveLiquidity).not.toHaveBeenCalled();
+      });
+
+      it("accepts zero minimums when allowZeroMin is set", async () => {
+        await module.removeLiquidity({
+          ...baseRequest(),
+          amountAMin: 0n,
+          amountBMin: 0n,
+          allowZeroMin: true,
+        });
+
+        expect(mockRouter.buildRemoveLiquidity).toHaveBeenCalledWith(
+          TO_ADDRESS,
+          TOKEN_A,
+          TOKEN_B,
+          500n,
+          0n,
+          0n,
+          1234567890,
+        );
+      });
+
+      it("derives minimums from a fresh removal quote when only slippageBps is given", async () => {
+        (mockClient.getPairAddress as jest.Mock).mockResolvedValue(
+          "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM",
+        );
+        (mockClient.pair as jest.Mock).mockReturnValue({
+          getReserves: jest
+            .fn()
+            .mockResolvedValue({ reserve0: 10_000n, reserve1: 20_000n }),
+          getTokens: jest
+            .fn()
+            .mockResolvedValue({ token0: TOKEN_A, token1: TOKEN_B }),
+        });
+        (mockClient.lpToken as jest.Mock).mockReturnValue({
+          totalSupply: jest.fn().mockResolvedValue(5_000n),
+        });
+
+        await module.removeLiquidity({
+          tokenA: TOKEN_A,
+          tokenB: TOKEN_B,
+          liquidity: 500n,
+          slippageBps: 100,
+          to: TO_ADDRESS,
+        });
+
+        // Quote: amountA=1000, amountB=2000; 1% slippage -> 990 / 1980.
+        expect(mockRouter.buildRemoveLiquidity).toHaveBeenCalledWith(
+          TO_ADDRESS,
+          TOKEN_A,
+          TOKEN_B,
+          500n,
+          990n,
+          1980n,
+          1234567890,
+        );
+      });
     });
   });
 
@@ -993,3 +1701,332 @@ describe("LiquidityModule", () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// Idempotent resubmission — addLiquidity() and removeLiquidity()
+// ---------------------------------------------------------------------------
+
+/**
+ * These tests exercise the submitIdempotent integration inside LiquidityModule.
+ *
+ * The scenario under test:
+ *   A transaction is sent to the Soroban RPC but the client-side polling
+ *   loop times out before confirmation arrives. The module must check the
+ *   real ledger status (via server.getTransaction) before deciding whether
+ *   to surface success, failure, or an error that allows a safe retry.
+ *
+ * Three distinct timeout outcomes are covered:
+ *   1. Timed-out but already landed (SUCCESS)  → treat as success, no resubmit.
+ *   2. Timed-out and landed but failed (FAILED) → propagate on-chain failure.
+ *   3. Timed-out and not yet found (NOT_FOUND)  → surface timeout for retry.
+ *
+ * A fourth case verifies that non-timeout failures bypass the idempotency
+ * check entirely and propagate immediately.
+ */
+describe("LiquidityModule — idempotent resubmission", () => {
+  const TOKEN_A = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+  const TOKEN_B = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4";
+  const TO_ADDRESS = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAK3IM";
+
+  // Reusable valid request shapes
+  const ADD_REQUEST = {
+    tokenA: TOKEN_A,
+    tokenB: TOKEN_B,
+    amountADesired: 1000n,
+    amountBDesired: 2000n,
+    amountAMin: 900n,
+    amountBMin: 1800n,
+    to: TO_ADDRESS,
+  };
+
+  const REMOVE_REQUEST = {
+    tokenA: TOKEN_A,
+    tokenB: TOKEN_B,
+    liquidity: 500n,
+    amountAMin: 400n,
+    amountBMin: 800n,
+    to: TO_ADDRESS,
+  };
+
+  // -----------------------------------------------------------------------
+  // Helpers
+  // -----------------------------------------------------------------------
+
+  /**
+   * Build a mock client for idempotency tests.
+   *
+   * `submitResult`  — what submitTransaction resolves to.
+   * `txStatusResult` — what server.getTransaction resolves to (the ledger check).
+   */
+  function createIdempotentClient(
+    submitResult: ReturnType<jest.Mock>,
+    txStatusResult?: rpc.Api.GetTransactionResponse,
+  ): CoralSwapClient {
+    const getTransactionMock = txStatusResult
+      ? jest.fn().mockResolvedValue(txStatusResult)
+      : jest.fn();
+
+    return {
+      router: {
+        buildAddLiquidity: jest.fn().mockReturnValue({}),
+        buildRemoveLiquidity: jest.fn().mockReturnValue({}),
+      },
+      submitTransaction: submitResult,
+      getDeadline: jest.fn().mockReturnValue(1234567890),
+      server: {
+        getTransaction: getTransactionMock,
+      },
+    } as unknown as CoralSwapClient;
+  }
+
+  /** Timeout result with a known txHash — simulates a polled-but-timed-out send. */
+  function timeoutResult(txHash = "landed-tx-hash") {
+    return jest.fn().mockResolvedValue({
+      success: false,
+      txHash,
+      error: {
+        code: "TX_TIMEOUT",
+        message: "Transaction confirmation timed out after 30 attempts",
+      },
+    });
+  }
+
+  /** Soroban RPC SUCCESS response (pre-built to simulate landing). */
+  function rpcSuccess(ledger = 999): rpc.Api.GetTransactionResponse {
+    return {
+      status: rpc.Api.GetTransactionStatus.SUCCESS,
+      ledger,
+      latestLedger: ledger,
+      latestLedgerCloseTime: Math.floor(Date.now() / 1000),
+      oldestLedger: 1,
+      oldestLedgerCloseTime: 0,
+      createdAt: Math.floor(Date.now() / 1000),
+      applicationOrder: 1,
+      feeBump: false,
+      envelopeXdr: {} as any,
+      resultXdr: {} as any,
+      resultMetaXdr: {} as any,
+      returnValue: i128Vec("1000", "2000", "500") as any,
+    } as rpc.Api.GetSuccessfulTransactionResponse;
+  }
+
+  /** Soroban RPC FAILED response. */
+  function rpcFailed(ledger = 999): rpc.Api.GetTransactionResponse {
+    return {
+      status: rpc.Api.GetTransactionStatus.FAILED,
+      ledger,
+      latestLedger: ledger,
+      latestLedgerCloseTime: Math.floor(Date.now() / 1000),
+      oldestLedger: 1,
+      oldestLedgerCloseTime: 0,
+      createdAt: Math.floor(Date.now() / 1000),
+      applicationOrder: 1,
+      feeBump: false,
+      envelopeXdr: {} as any,
+      resultXdr: {} as any,
+      resultMetaXdr: {} as any,
+    } as rpc.Api.GetFailedTransactionResponse;
+  }
+
+  /** Soroban RPC NOT_FOUND response. */
+  function rpcNotFound(): rpc.Api.GetTransactionResponse {
+    return {
+      status: rpc.Api.GetTransactionStatus.NOT_FOUND,
+      latestLedger: 1000,
+      latestLedgerCloseTime: Math.floor(Date.now() / 1000),
+      oldestLedger: 1,
+      oldestLedgerCloseTime: 0,
+    } as rpc.Api.GetMissingTransactionResponse;
+  }
+
+  // -----------------------------------------------------------------------
+  // addLiquidity() — idempotency scenarios
+  // -----------------------------------------------------------------------
+  describe("addLiquidity() — idempotent resubmission", () => {
+    it("returns success when a timed-out tx is found to have landed (SUCCESS)", async () => {
+      const client = createIdempotentClient(timeoutResult(), rpcSuccess(42));
+      const module = new LiquidityModule(client);
+
+      const result = await module.addLiquidity(ADD_REQUEST);
+
+      // Should resolve as success using the tx hash from the timeout result
+      expect(result.txHash).toBe("landed-tx-hash");
+      expect(result.ledger).toBe(42);
+      expect(result.amountA).toBe(ADD_REQUEST.amountADesired);
+      expect(result.amountB).toBe(ADD_REQUEST.amountBDesired);
+    });
+
+    it("does not call submitTransaction a second time when the tx is already landed", async () => {
+      const submitMock = timeoutResult();
+      const client = createIdempotentClient(submitMock, rpcSuccess());
+      const module = new LiquidityModule(client);
+
+      await module.addLiquidity(ADD_REQUEST);
+
+      // submitTransaction must only be called once — no duplicate deposit
+      expect(submitMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("throws TransactionError when a timed-out tx is found to have failed on-chain (FAILED)", async () => {
+      const client = createIdempotentClient(timeoutResult(), rpcFailed());
+      const module = new LiquidityModule(client);
+
+      await expect(module.addLiquidity(ADD_REQUEST)).rejects.toThrow(TransactionError);
+      await expect(module.addLiquidity(ADD_REQUEST)).rejects.toThrow("Add liquidity failed");
+    });
+
+    it("throws TransactionError with original timeout message when tx is NOT_FOUND after timeout", async () => {
+      // The tx timed out and the ledger has no record — safe to retry fresh
+      const client = createIdempotentClient(timeoutResult(), rpcNotFound());
+      const module = new LiquidityModule(client);
+
+      await expect(module.addLiquidity(ADD_REQUEST)).rejects.toThrow(TransactionError);
+      await expect(module.addLiquidity(ADD_REQUEST)).rejects.toThrow("Add liquidity failed");
+    });
+
+    it("throws TransactionError immediately for non-timeout failures (no status check)", async () => {
+      const genuineFailure = jest.fn().mockResolvedValue({
+        success: false,
+        txHash: "fail-hash",
+        error: {
+          code: "INSUFFICIENT_BALANCE",
+          message: "Insufficient balance",
+        },
+      });
+      const getTransactionMock = jest.fn();
+      const client = createIdempotentClient(genuineFailure, undefined);
+      // Inject getTransaction separately to assert it is never called
+      (client.server as any).getTransaction = getTransactionMock;
+
+      await expect(module_from(client).addLiquidity(ADD_REQUEST)).rejects.toThrow(
+        "Add liquidity failed: Insufficient balance",
+      );
+
+      // idempotency check must NOT be triggered for non-timeout errors
+      expect(getTransactionMock).not.toHaveBeenCalled();
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // removeLiquidity() — idempotency scenarios
+  // -----------------------------------------------------------------------
+  describe("removeLiquidity() — idempotent resubmission", () => {
+    it("returns success when a timed-out tx is found to have landed (SUCCESS)", async () => {
+      const client = createIdempotentClient(timeoutResult(), rpcSuccess(77));
+      const module = new LiquidityModule(client);
+
+      const result = await module.removeLiquidity(REMOVE_REQUEST);
+
+      expect(result.txHash).toBe("landed-tx-hash");
+      expect(result.ledger).toBe(77);
+      expect(result.liquidity).toBe(REMOVE_REQUEST.liquidity);
+    });
+
+    it("does not call submitTransaction a second time when the tx is already landed", async () => {
+      const submitMock = timeoutResult();
+      const client = createIdempotentClient(submitMock, rpcSuccess());
+      const module = new LiquidityModule(client);
+
+      await module.removeLiquidity(REMOVE_REQUEST);
+
+      // submitTransaction must only be called once — no duplicate withdrawal
+      expect(submitMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("throws TransactionError when a timed-out tx is found to have failed on-chain (FAILED)", async () => {
+      const client = createIdempotentClient(timeoutResult(), rpcFailed());
+      const module = new LiquidityModule(client);
+
+      await expect(module.removeLiquidity(REMOVE_REQUEST)).rejects.toThrow(TransactionError);
+      await expect(module.removeLiquidity(REMOVE_REQUEST)).rejects.toThrow("Remove liquidity failed");
+    });
+
+    it("throws TransactionError with original timeout message when tx is NOT_FOUND after timeout", async () => {
+      const client = createIdempotentClient(timeoutResult(), rpcNotFound());
+      const module = new LiquidityModule(client);
+
+      await expect(module.removeLiquidity(REMOVE_REQUEST)).rejects.toThrow(TransactionError);
+      await expect(module.removeLiquidity(REMOVE_REQUEST)).rejects.toThrow("Remove liquidity failed");
+    });
+
+    it("throws TransactionError immediately for non-timeout failures (no status check)", async () => {
+      const genuineFailure = jest.fn().mockResolvedValue({
+        success: false,
+        txHash: "fail-hash",
+        error: {
+          code: "INSUFFICIENT_LP_BALANCE",
+          message: "Insufficient LP balance",
+        },
+      });
+      const getTransactionMock = jest.fn();
+      const client = createIdempotentClient(genuineFailure, undefined);
+      (client.server as any).getTransaction = getTransactionMock;
+
+      await expect(module_from(client).removeLiquidity(REMOVE_REQUEST)).rejects.toThrow(
+        "Remove liquidity failed: Insufficient LP balance",
+      );
+
+      expect(getTransactionMock).not.toHaveBeenCalled();
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // Edge cases
+  // -----------------------------------------------------------------------
+  describe("edge cases", () => {
+    it("addLiquidity: does not call getTransaction when timeout result has no txHash", async () => {
+      const timeoutNoHash = jest.fn().mockResolvedValue({
+        success: false,
+        error: {
+          code: "TX_TIMEOUT",
+          message: "timed out",
+        },
+        // txHash intentionally absent
+      });
+      const getTransactionMock = jest.fn();
+      const client = createIdempotentClient(timeoutNoHash, undefined);
+      (client.server as any).getTransaction = getTransactionMock;
+
+      await expect(module_from(client).addLiquidity(ADD_REQUEST)).rejects.toThrow(TransactionError);
+      expect(getTransactionMock).not.toHaveBeenCalled();
+    });
+
+    it("removeLiquidity: does not call getTransaction when timeout result has no txHash", async () => {
+      const timeoutNoHash = jest.fn().mockResolvedValue({
+        success: false,
+        error: {
+          code: "TX_TIMEOUT",
+          message: "timed out",
+        },
+      });
+      const getTransactionMock = jest.fn();
+      const client = createIdempotentClient(timeoutNoHash, undefined);
+      (client.server as any).getTransaction = getTransactionMock;
+
+      await expect(module_from(client).removeLiquidity(REMOVE_REQUEST)).rejects.toThrow(TransactionError);
+      expect(getTransactionMock).not.toHaveBeenCalled();
+    });
+
+    it("addLiquidity: propagates timeout as TransactionError when getTransaction call fails", async () => {
+      // Simulates an RPC outage during the idempotency check
+      const client = {
+        router: {
+          buildAddLiquidity: jest.fn().mockReturnValue({}),
+        },
+        submitTransaction: timeoutResult("rpc-down-hash"),
+        getDeadline: jest.fn().mockReturnValue(1234567890),
+        server: {
+          getTransaction: jest.fn().mockRejectedValue(new Error("RPC unreachable")),
+        },
+      } as unknown as CoralSwapClient;
+
+      // Falls back to the original timeout result, which surfaces as an error
+      await expect(module_from(client).addLiquidity(ADD_REQUEST)).rejects.toThrow(TransactionError);
+    });
+  });
+});
+
+// Small factory used inside idempotency tests to avoid forward-reference issues.
+function module_from(client: CoralSwapClient): LiquidityModule {
+  return new LiquidityModule(client);
+}
