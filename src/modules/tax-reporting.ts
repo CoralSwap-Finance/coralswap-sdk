@@ -1,6 +1,9 @@
 import { CoralSwapClient } from "@/client";
 import { fromSorobanAmount } from "@/utils/amounts";
 import { validateAddress } from "@/utils/validation";
+import { EventCursor } from "@/utils/event-cursor";
+import { parseRpcContractEvent } from "@/utils/events";
+import { CoralSwapEvent } from "@/types/events";
 import { EventCursor, decodeEventTopic, MIN_START_LEDGER } from "@/utils/event-cursor";
 import {
   ledgerToApproxTime,
@@ -20,6 +23,16 @@ export interface ExportOptions {
   toDate?: Date;
   /** IANA timezone string for date formatting (e.g. 'America/New_York'). Defaults to UTC. */
   timezone?: string;
+  /**
+   * Events fetched per `getEvents` page. Defaults to 200; only adjust when
+   * profiling RPC round trips.
+   */
+  pageSize?: number;
+  /**
+   * Upper ledger bound of the export window. Defaults to the current ledger;
+   * primarily useful for deterministic tests and re-exports.
+   */
+  toLedger?: number;
 }
 
 /**
@@ -103,6 +116,9 @@ const DEFAULT_HISTORY_WINDOW = 86400 / LEDGER_CLOSE_INTERVAL_SECONDS;
 /** Upper bound on events pulled per topic for a single report. */
 const MAX_HISTORY_EVENTS = 200;
 
+/** Topics that map to reportable trades. */
+const REPORTABLE_TOPICS = ["swap", "add_liquidity", "remove_liquidity"] as const;
+
 /**
  * Tax reporting module for CoralSwap.
  *
@@ -112,6 +128,11 @@ const MAX_HISTORY_EVENTS = 200;
  * All amounts are in human-readable format (not raw stroops).
  * USD values are approximated at 0 when no price feed is available
  * (on-chain USD prices are not natively available on Soroban).
+ *
+ * Event fetching goes through the shared {@link EventCursor} utility, which
+ * encodes topic filters as base64 ScVal XDR and follows RPC pagination; the
+ * payloads themselves are decoded by the shared `parseRpcContractEvent`
+ * helper used by all history readers.
  *
  * @example
  * const tax = new TaxReportingModule(client);
@@ -128,7 +149,7 @@ export class TaxReportingModule {
    * Export full trade history (swaps + liquidity events) for an address.
    *
    * @param address - Stellar account address (G...) or contract address (C...)
-   * @param options - Export format and date range options
+   * @param options - Export format, date range and paging options
    * @returns CSV string or JSON string depending on `options.format`
    */
   async exportTradeHistory(
@@ -137,6 +158,38 @@ export class TaxReportingModule {
   ): Promise<string> {
     validateAddress(address, "address");
 
+    const {
+      format = "csv",
+      fromDate,
+      toDate,
+      timezone = "UTC",
+      pageSize,
+      toLedger,
+    } = options;
+
+    const currentLedger =
+      toLedger ?? (await this.client.getCurrentLedger());
+    const startLedger = Math.max(0, currentLedger - DEFAULT_HISTORY_WINDOW);
+
+    const cursor = new EventCursor({
+      server: this.client.server,
+      startLedger,
+      endLedger: currentLedger,
+      topics: [...REPORTABLE_TOPICS],
+      pageSize,
+    });
+    const events = await cursor.fetchAll();
+
+    const rows: TaxReportRow[] = [];
+    for (const rawEvent of events) {
+      const parsed = parseRpcContractEvent(rawEvent);
+      if (!parsed) continue;
+
+      const entry = this.toReportRow(parsed);
+      if (!entry || entry.owner !== address) continue;
+
+      rows.push(entry.row);
+    }
     const { format = "csv", fromDate, toDate, timezone = "UTC" } = options;
 
     const currentLedger = await this.client.getCurrentLedger();
@@ -155,10 +208,7 @@ export class TaxReportingModule {
       this.fetchLiquidityEvents(address, startLedger, head),
     ]);
 
-    const rows: TaxReportRow[] = [
-      ...swapEvents,
-      ...liquidityEvents,
-    ].sort((a, b) => a.date.localeCompare(b.date));
+    rows.sort((a, b) => a.date.localeCompare(b.date));
 
     const filtered = rows.filter((row) => {
       const d = new Date(row.date);
@@ -182,6 +232,52 @@ export class TaxReportingModule {
   // Private helpers
   // ---------------------------------------------------------------------------
 
+  /**
+   * Map a parsed on-chain event to a report row plus the address whose trade
+   * it was (swap sender or liquidity provider), or null when the event type
+   * is not reportable.
+   */
+  private toReportRow(
+    event: CoralSwapEvent,
+  ): { owner: string; row: TaxReportRow } | null {
+    const date = new Date(event.timestamp * 1000).toISOString();
+
+    if (event.type === "swap") {
+      const feeAmount = (event.amountIn * BigInt(event.feeBps)) / 10000n;
+      return {
+        owner: event.sender,
+        row: {
+          date,
+          type: "swap",
+          tokenIn: event.tokenIn,
+          amountIn: fromSorobanAmount(event.amountIn, TOKEN_DECIMALS),
+          tokenOut: event.tokenOut,
+          amountOut: fromSorobanAmount(event.amountOut, TOKEN_DECIMALS),
+          fee: fromSorobanAmount(feeAmount, TOKEN_DECIMALS),
+          usdValue: "0.00",
+          txHash: event.txHash,
+        },
+      };
+    }
+
+    if (event.type === "add_liquidity" || event.type === "remove_liquidity") {
+      return {
+        owner: event.provider,
+        row: {
+          date,
+          type: event.type,
+          tokenIn: event.tokenA,
+          amountIn: fromSorobanAmount(event.amountA, TOKEN_DECIMALS),
+          tokenOut: event.tokenB,
+          amountOut: fromSorobanAmount(event.amountB, TOKEN_DECIMALS),
+          fee: "0.0000000",
+          usdValue: "0.00",
+          txHash: event.txHash,
+        },
+      };
+    }
+
+    return null;
   private async fetchSwapEvents(
     address: string,
     startLedger: number,
@@ -496,7 +592,7 @@ export class TaxReportingModule {
 }
 
 // ---------------------------------------------------------------------------
-// Internal types & helpers
+// Internal helpers
 // ---------------------------------------------------------------------------
 
 interface RawEvent {

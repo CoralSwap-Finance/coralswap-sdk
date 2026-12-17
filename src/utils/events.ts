@@ -41,6 +41,21 @@ const KNOWN_TOPICS = new Set<string>(Object.values(EVENT_TOPICS));
 // ScVal decoding helpers (safe-guarded against invalid XDR)
 // ---------------------------------------------------------------------------
 
+/**
+ * Decode an ScVal i128 to a bigint.
+ */
+function decodeI128(val: xdr.ScVal): bigint {
+  const parts = val.i128();
+  return (toBigInt(parts.hi()) << 64n) + toBigInt(parts.lo());
+}
+
+/** Coerce an XDR Hyper word (object or bigint) to a bigint. */
+function toBigInt(word: unknown): bigint {
+  const w = word as { toBigInt?: () => bigint; toString?: () => string } | bigint | undefined;
+  if (typeof w === "bigint") return w;
+  if (w && typeof w.toBigInt === "function") return w.toBigInt();
+  return BigInt(String(w));
+}
 
 /**
  * Decode an ScVal u32 to a number.
@@ -372,35 +387,114 @@ export class EventParser {
       decodeStatus: "complete",
     };
 
-    switch (topicName) {
-      case EVENT_TOPICS.SWAP:
-        return this.parseSwap(data, base);
-      case EVENT_TOPICS.ADD_LIQUIDITY:
-      case EVENT_TOPICS.REMOVE_LIQUIDITY:
-        return this.parseLiquidity(
-          data,
-          base,
-          topicName as "add_liquidity" | "remove_liquidity",
-        );
-      case EVENT_TOPICS.FLASH_LOAN:
-        return this.parseFlashLoan(data, base);
-      case EVENT_TOPICS.MINT:
-        return this.parseMint(data, base);
-      case EVENT_TOPICS.BURN:
-        return this.parseBurn(data, base);
-      case EVENT_TOPICS.SYNC:
-        return this.parseSync(data, base);
-      case EVENT_TOPICS.FEE_UPDATE:
-        return this.parseFeeUpdate(data, base);
-      default:
-        return null;
-    }
+    return decodeContractEventPayload(topicName, data, base);
   }
+}
 
-  // -------------------------------------------------------------------------
-  // Per-event parsers
-  // -------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Shared payload decoding + RPC event parsing
+// ---------------------------------------------------------------------------
 
+/**
+ * Decode the `ScVal` data payload of a recognised CoralSwap contract event
+ * into its typed form.
+ *
+ * Shared by {@link EventParser} (XDR diagnostic events from transaction meta)
+ * and {@link parseRpcContractEvent} (events returned by `getEvents`), so the
+ * two entry points can never drift apart in how they decode a swap or
+ * liquidity payload.
+ *
+ * @returns The typed event, or null when the topic is not recognised.
+ * @throws {ValidationError} When a recognised payload is missing a field.
+ */
+export function decodeContractEventPayload(
+  topicName: string,
+  data: xdr.ScVal,
+  base: Omit<ContractEvent, "type">,
+): CoralSwapEvent | null {
+  switch (topicName) {
+    case EVENT_TOPICS.SWAP: {
+      const map = requireMap(data);
+      return {
+        ...base,
+        type: "swap",
+        sender: decodeAddress(requireMapValue(map, "sender")),
+        tokenIn: decodeAddress(requireMapValue(map, "token_in")),
+        tokenOut: decodeAddress(requireMapValue(map, "token_out")),
+        amountIn: decodeI128(requireMapValue(map, "amount_in")),
+        amountOut: decodeI128(requireMapValue(map, "amount_out")),
+        feeBps: decodeU32(requireMapValue(map, "fee_bps")),
+      } satisfies SwapEvent;
+    }
+    case EVENT_TOPICS.ADD_LIQUIDITY:
+    case EVENT_TOPICS.REMOVE_LIQUIDITY: {
+      const map = requireMap(data);
+      return {
+        ...base,
+        type: topicName,
+        provider: decodeAddress(requireMapValue(map, "provider")),
+        tokenA: decodeAddress(requireMapValue(map, "token_a")),
+        tokenB: decodeAddress(requireMapValue(map, "token_b")),
+        amountA: decodeI128(requireMapValue(map, "amount_a")),
+        amountB: decodeI128(requireMapValue(map, "amount_b")),
+        liquidity: decodeI128(requireMapValue(map, "liquidity")),
+      } satisfies LiquidityEvent;
+    }
+    case EVENT_TOPICS.FLASH_LOAN: {
+      const map = requireMap(data);
+      return {
+        ...base,
+        type: "flash_loan",
+        borrower: decodeAddress(requireMapValue(map, "borrower")),
+        token: decodeAddress(requireMapValue(map, "token")),
+        amount: decodeI128(requireMapValue(map, "amount")),
+        fee: decodeI128(requireMapValue(map, "fee")),
+      } satisfies FlashLoanContractEvent;
+    }
+    case EVENT_TOPICS.MINT: {
+      const map = requireMap(data);
+      return {
+        ...base,
+        type: "mint",
+        sender: decodeAddress(requireMapValue(map, "sender")),
+        amountA: decodeI128(requireMapValue(map, "amount_a")),
+        amountB: decodeI128(requireMapValue(map, "amount_b")),
+        liquidity: decodeI128(requireMapValue(map, "liquidity")),
+      } satisfies MintEvent;
+    }
+    case EVENT_TOPICS.BURN: {
+      const map = requireMap(data);
+      return {
+        ...base,
+        type: "burn",
+        sender: decodeAddress(requireMapValue(map, "sender")),
+        amountA: decodeI128(requireMapValue(map, "amount_a")),
+        amountB: decodeI128(requireMapValue(map, "amount_b")),
+        liquidity: decodeI128(requireMapValue(map, "liquidity")),
+        to: decodeAddress(requireMapValue(map, "to")),
+      } satisfies BurnEvent;
+    }
+    case EVENT_TOPICS.SYNC: {
+      const map = requireMap(data);
+      return {
+        ...base,
+        type: "sync",
+        reserve0: decodeI128(requireMapValue(map, "reserve0")),
+        reserve1: decodeI128(requireMapValue(map, "reserve1")),
+      } satisfies SyncEvent;
+    }
+    case EVENT_TOPICS.FEE_UPDATE: {
+      const map = requireMap(data);
+      return {
+        ...base,
+        type: "fee_update",
+        previousFeeBps: decodeU32(requireMapValue(map, "previous_fee_bps")),
+        newFeeBps: decodeU32(requireMapValue(map, "new_fee_bps")),
+        volatility: decodeI128(requireMapValue(map, "volatility")),
+      } satisfies FeeUpdateEvent;
+    }
+    default:
+      return null;
   private parseSwap(
     data: xdr.ScVal,
     base: Omit<ContractEvent, "type">,
@@ -419,7 +513,84 @@ export class EventParser {
       feeBps: decodeU32(requireMapValue(map, "fee_bps")),
     };
   }
+}
 
+/** Require an ScMap payload, throwing a descriptive error otherwise. */
+function requireMap(data: xdr.ScVal): xdr.ScMapEntry[] {
+  const map = data.map();
+  if (!map) throw new ValidationError("Event data is not an ScMap");
+  return map;
+}
+
+/**
+ * Loose shape of one entry from a decoded `getEvents` response.
+ *
+ * Fields are optional and loosely typed because tests and older RPC builds
+ * may omit them; parsing simply skips such events.
+ */
+export interface RawRpcContractEvent {
+  /** Topic segments — decoded `xdr.ScVal`s, or base64 XDR strings. */
+  topic?: unknown[];
+  /** Event payload — decoded `xdr.ScVal`, or base64 XDR string. */
+  value?: unknown;
+  /** Emitting contract — `Contract` instance or address string. */
+  contractId?: unknown;
+  ledger?: number;
+  ledgerClosedAt?: string;
+  txHash?: string;
+}
+
+/**
+ * Parse a single `getEvents` response entry into a typed
+ * {@link CoralSwapEvent}.
+ *
+ * Understands both representations of an RPC event entry: the decoded form
+ * returned by `SorobanRpc.Server.getEvents()` (topics and value already
+ * parsed into `xdr.ScVal`) and the raw form (base64 XDR strings).
+ *
+ * Returns null for unrecognised or malformed events instead of throwing, so
+ * history exports degrade gracefully.
+ *
+ * @example
+ * ```ts
+ * const cursor = new EventCursor({ server, startLedger, topics: ['swap'] });
+ * const swaps = (await cursor.fetchAll())
+ *   .map(parseRpcContractEvent)
+ *   .filter((e): e is SwapEvent => e?.type === 'swap');
+ * ```
+ */
+export function parseRpcContractEvent(
+  raw: RawRpcContractEvent,
+): CoralSwapEvent | null {
+  const topicName = extractRpcTopicName(raw.topic?.[0]);
+  if (!topicName || !KNOWN_TOPICS.has(topicName)) return null;
+
+  const data = extractRpcEventValue(raw.value);
+  if (!data) return null;
+
+  let contractId = "";
+  try {
+    contractId = raw.contractId === undefined || raw.contractId === null
+      ? ""
+      : String(raw.contractId);
+  } catch {
+    contractId = "";
+  }
+
+  const ledger = typeof raw.ledger === "number" ? raw.ledger : 0;
+  const timestamp = raw.ledgerClosedAt
+    ? Math.floor(new Date(raw.ledgerClosedAt).getTime() / 1000)
+    : ledger;
+
+  try {
+    return decodeContractEventPayload(topicName, data, {
+      contractId,
+      ledger,
+      timestamp,
+      txHash: raw.txHash ?? "",
+    });
+  } catch {
+    return null;
   private parseLiquidity(
     data: xdr.ScVal,
     base: Omit<ContractEvent, "type">,
@@ -473,7 +644,30 @@ export class EventParser {
       liquidity: decodeI128(requireMapValue(map, "liquidity")),
     };
   }
+}
 
+/** Extract the CoralSwap event name from an RPC topic segment. */
+function extractRpcTopicName(segment: unknown): string | null {
+  if (segment === null || segment === undefined) return null;
+
+  if (typeof segment === "string") {
+    // Raw RPC responses carry base64 XDR topic segments; decode when possible.
+    try {
+      const scv = xdr.ScVal.fromXDR(segment, "base64");
+      const name = decodeString(scv);
+      if (name) return name;
+    } catch {
+      // Fall through and treat the string as a literal topic name.
+    }
+    return segment;
+  }
+
+  // Decoded responses carry xdr.ScVal topics.
+  const scv = segment as xdr.ScVal;
+  try {
+    return decodeString(scv) || null;
+  } catch {
+    return null;
   private parseBurn(
     data: xdr.ScVal,
     base: Omit<ContractEvent, "type">,
@@ -506,7 +700,18 @@ export class EventParser {
       reserve1: decodeI128(requireMapValue(map, "reserve1")),
     };
   }
+}
 
+/** Extract the ScVal payload of an RPC event entry. */
+function extractRpcEventValue(value: unknown): xdr.ScVal | null {
+  if (!value) return null;
+
+  if (typeof value === "string") {
+    try {
+      return xdr.ScVal.fromXDR(value, "base64");
+    } catch {
+      return null;
+    }
   private parseFeeUpdate(
     data: xdr.ScVal,
     base: Omit<ContractEvent, "type">,
@@ -522,7 +727,12 @@ export class EventParser {
       volatility: decodeI128(requireMapValue(map, "volatility")),
     };
   }
+
+  // Decoded xdr.ScVal: any object exposing ScVal accessors qualifies.
+  const scv = value as xdr.ScVal;
+  return typeof scv.map === "function" ? scv : null;
 }
+
 
 // ---------------------------------------------------------------------------
 // decodeEvents utility
