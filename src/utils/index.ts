@@ -81,8 +81,20 @@ export {
   EVENT_TOPICS,
   decodeEvents,
   decodeEventsFromXdr,
+  decodeContractEventPayload,
+  parseRpcContractEvent,
 } from './events';
-export type { DecodeEventsOptions } from './events';
+export type { DecodeEventsOptions, RawRpcContractEvent } from './events';
+
+export {
+  EventCursor,
+  encodeEventTopic,
+  buildTopicMatchers,
+  TOPIC_WILDCARD,
+  DEFAULT_EVENT_PAGE_SIZE,
+  MAX_EVENT_PAGE_SIZE,
+} from './event-cursor';
+export type { EventCursorOptions } from './event-cursor';
 
 export {
   getVotingPower,

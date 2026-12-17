@@ -1,7 +1,9 @@
 import { CoralSwapClient } from "@/client";
 import { fromSorobanAmount } from "@/utils/amounts";
 import { validateAddress } from "@/utils/validation";
-import { SorobanRpc } from "@stellar/stellar-sdk";
+import { EventCursor } from "@/utils/event-cursor";
+import { parseRpcContractEvent } from "@/utils/events";
+import { CoralSwapEvent } from "@/types/events";
 
 /**
  * Options for exporting trade history.
@@ -15,6 +17,16 @@ export interface ExportOptions {
   toDate?: Date;
   /** IANA timezone string for date formatting (e.g. 'America/New_York'). Defaults to UTC. */
   timezone?: string;
+  /**
+   * Events fetched per `getEvents` page. Defaults to 200; only adjust when
+   * profiling RPC round trips.
+   */
+  pageSize?: number;
+  /**
+   * Upper ledger bound of the export window. Defaults to the current ledger;
+   * primarily useful for deterministic tests and re-exports.
+   */
+  toLedger?: number;
 }
 
 /**
@@ -49,6 +61,9 @@ const TOKEN_DECIMALS = 7;
 /** Default ledger history window when no date range is provided. */
 const DEFAULT_HISTORY_WINDOW = 17280; // ~1 day of ledgers
 
+/** Topics that map to reportable trades. */
+const REPORTABLE_TOPICS = ["swap", "add_liquidity", "remove_liquidity"] as const;
+
 /**
  * Tax reporting module for CoralSwap.
  *
@@ -58,6 +73,11 @@ const DEFAULT_HISTORY_WINDOW = 17280; // ~1 day of ledgers
  * All amounts are in human-readable format (not raw stroops).
  * USD values are approximated at 0 when no price feed is available
  * (on-chain USD prices are not natively available on Soroban).
+ *
+ * Event fetching goes through the shared {@link EventCursor} utility, which
+ * encodes topic filters as base64 ScVal XDR and follows RPC pagination; the
+ * payloads themselves are decoded by the shared `parseRpcContractEvent`
+ * helper used by all history readers.
  *
  * @example
  * const tax = new TaxReportingModule(client);
@@ -74,7 +94,7 @@ export class TaxReportingModule {
    * Export full trade history (swaps + liquidity events) for an address.
    *
    * @param address - Stellar account address (G...) or contract address (C...)
-   * @param options - Export format and date range options
+   * @param options - Export format, date range and paging options
    * @returns CSV string or JSON string depending on `options.format`
    */
   async exportTradeHistory(
@@ -83,20 +103,40 @@ export class TaxReportingModule {
   ): Promise<string> {
     validateAddress(address, "address");
 
-    const { format = "csv", fromDate, toDate, timezone = "UTC" } = options;
+    const {
+      format = "csv",
+      fromDate,
+      toDate,
+      timezone = "UTC",
+      pageSize,
+      toLedger,
+    } = options;
 
-    const currentLedger = await this.client.getCurrentLedger();
+    const currentLedger =
+      toLedger ?? (await this.client.getCurrentLedger());
     const startLedger = Math.max(0, currentLedger - DEFAULT_HISTORY_WINDOW);
 
-    const [swapEvents, liquidityEvents] = await Promise.all([
-      this.fetchSwapEvents(address, startLedger),
-      this.fetchLiquidityEvents(address, startLedger),
-    ]);
+    const cursor = new EventCursor({
+      server: this.client.server,
+      startLedger,
+      endLedger: currentLedger,
+      topics: [...REPORTABLE_TOPICS],
+      pageSize,
+    });
+    const events = await cursor.fetchAll();
 
-    const rows: TaxReportRow[] = [
-      ...swapEvents,
-      ...liquidityEvents,
-    ].sort((a, b) => a.date.localeCompare(b.date));
+    const rows: TaxReportRow[] = [];
+    for (const rawEvent of events) {
+      const parsed = parseRpcContractEvent(rawEvent);
+      if (!parsed) continue;
+
+      const entry = this.toReportRow(parsed);
+      if (!entry || entry.owner !== address) continue;
+
+      rows.push(entry.row);
+    }
+
+    rows.sort((a, b) => a.date.localeCompare(b.date));
 
     const filtered = rows.filter((row) => {
       const d = new Date(row.date);
@@ -120,161 +160,58 @@ export class TaxReportingModule {
   // Private helpers
   // ---------------------------------------------------------------------------
 
-  private async fetchSwapEvents(
-    address: string,
-    startLedger: number,
-  ): Promise<TaxReportRow[]> {
-    const response = await this.fetchEvents(startLedger, ["swap"]);
-    const rows: TaxReportRow[] = [];
+  /**
+   * Map a parsed on-chain event to a report row plus the address whose trade
+   * it was (swap sender or liquidity provider), or null when the event type
+   * is not reportable.
+   */
+  private toReportRow(
+    event: CoralSwapEvent,
+  ): { owner: string; row: TaxReportRow } | null {
+    const date = new Date(event.timestamp * 1000).toISOString();
 
-    for (const ev of response) {
-      const data = decodeMapEvent(ev.value);
-      if (!data) continue;
-
-      const sender = readAddress(data, "sender");
-      if (sender && sender !== address) continue;
-
-      const amountIn = readI128(data, "amount_in") ?? 0n;
-      const amountOut = readI128(data, "amount_out") ?? 0n;
-      const feeBps = readU32(data, "fee_bps") ?? 0;
-      const feeAmount = (amountIn * BigInt(feeBps)) / 10000n;
-
-      rows.push({
-        date: new Date(ev.ledgerClosedAt ?? 0).toISOString(),
-        type: "swap",
-        tokenIn: readAddress(data, "token_in") ?? "",
-        amountIn: fromSorobanAmount(amountIn, TOKEN_DECIMALS),
-        tokenOut: readAddress(data, "token_out") ?? "",
-        amountOut: fromSorobanAmount(amountOut, TOKEN_DECIMALS),
-        fee: fromSorobanAmount(feeAmount, TOKEN_DECIMALS),
-        usdValue: "0.00",
-        txHash: ev.txHash ?? "",
-      });
+    if (event.type === "swap") {
+      const feeAmount = (event.amountIn * BigInt(event.feeBps)) / 10000n;
+      return {
+        owner: event.sender,
+        row: {
+          date,
+          type: "swap",
+          tokenIn: event.tokenIn,
+          amountIn: fromSorobanAmount(event.amountIn, TOKEN_DECIMALS),
+          tokenOut: event.tokenOut,
+          amountOut: fromSorobanAmount(event.amountOut, TOKEN_DECIMALS),
+          fee: fromSorobanAmount(feeAmount, TOKEN_DECIMALS),
+          usdValue: "0.00",
+          txHash: event.txHash,
+        },
+      };
     }
 
-    return rows;
-  }
-
-  private async fetchLiquidityEvents(
-    address: string,
-    startLedger: number,
-  ): Promise<TaxReportRow[]> {
-    const [addEvents, removeEvents] = await Promise.all([
-      this.fetchEvents(startLedger, ["add_liquidity"]),
-      this.fetchEvents(startLedger, ["remove_liquidity"]),
-    ]);
-
-    const rows: TaxReportRow[] = [];
-
-    for (const ev of [...addEvents, ...removeEvents]) {
-      const isAdd = (ev.topic?.[0] ?? "") === "add_liquidity";
-      const data = decodeMapEvent(ev.value);
-      if (!data) continue;
-
-      const provider = readAddress(data, "provider");
-      if (provider && provider !== address) continue;
-
-      const amountA = readI128(data, "amount_a") ?? 0n;
-      const amountB = readI128(data, "amount_b") ?? 0n;
-      const tokenA = readAddress(data, "token_a") ?? "";
-      const tokenB = readAddress(data, "token_b") ?? "";
-
-      rows.push({
-        date: new Date(ev.ledgerClosedAt ?? 0).toISOString(),
-        type: isAdd ? "add_liquidity" : "remove_liquidity",
-        tokenIn: tokenA,
-        amountIn: fromSorobanAmount(amountA, TOKEN_DECIMALS),
-        tokenOut: tokenB,
-        amountOut: fromSorobanAmount(amountB, TOKEN_DECIMALS),
-        fee: "0.0000000",
-        usdValue: "0.00",
-        txHash: ev.txHash ?? "",
-      });
+    if (event.type === "add_liquidity" || event.type === "remove_liquidity") {
+      return {
+        owner: event.provider,
+        row: {
+          date,
+          type: event.type,
+          tokenIn: event.tokenA,
+          amountIn: fromSorobanAmount(event.amountA, TOKEN_DECIMALS),
+          tokenOut: event.tokenB,
+          amountOut: fromSorobanAmount(event.amountB, TOKEN_DECIMALS),
+          fee: "0.0000000",
+          usdValue: "0.00",
+          txHash: event.txHash,
+        },
+      };
     }
 
-    return rows;
-  }
-
-  private async fetchEvents(
-    startLedger: number,
-    topics: string[],
-  ): Promise<RawEvent[]> {
-    const request: SorobanRpc.Server.GetEventsRequest = {
-      startLedger,
-      filters: [{ type: "contract", contractIds: [], topics: [topics] }],
-      limit: 200,
-    };
-
-    const response = await this.client.server.getEvents(request);
-    if (!response || !Array.isArray(response.events)) return [];
-    return response.events as unknown as RawEvent[];
+    return null;
   }
 }
 
 // ---------------------------------------------------------------------------
-// Internal types & helpers
+// Internal helpers
 // ---------------------------------------------------------------------------
-
-interface RawEvent {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  value: any;
-  topic?: string[];
-  txHash?: string;
-  ledgerClosedAt?: string | number;
-  ledger?: number;
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function decodeMapEvent(value: any): Map<string, any> | null {
-  const entries: unknown[] =
-    typeof value?.map === "function" ? value.map() : value?._value;
-  if (!Array.isArray(entries)) return null;
-
-  const map = new Map<string, unknown>();
-  for (const entry of entries as Array<{ key: unknown; val: unknown }>) {
-    const k = entry.key as Record<string, () => { toString(): string }>;
-    let key: string | undefined;
-    try {
-      key = k.sym?.().toString() ?? k.str?.().toString();
-    } catch { /* skip */ }
-    if (key) map.set(key, entry.val);
-  }
-  return map as Map<string, unknown>;
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function readAddress(map: Map<string, any>, key: string): string | undefined {
-  const val = map.get(key);
-  if (!val) return undefined;
-  try {
-    if (typeof val.address === "function") return val.address().toString();
-    if (typeof val._value?.toString === "function") return val._value.toString();
-  } catch { /* skip */ }
-  return undefined;
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function readI128(map: Map<string, any>, key: string): bigint | undefined {
-  const val = map.get(key);
-  if (!val) return undefined;
-  try {
-    if (typeof val.i128 === "function") {
-      const parts = val.i128();
-      return (BigInt(parts.hi().toString()) << 64n) + BigInt(parts.lo().toString());
-    }
-  } catch { /* skip */ }
-  return undefined;
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function readU32(map: Map<string, any>, key: string): number | undefined {
-  const val = map.get(key);
-  if (!val) return undefined;
-  try {
-    if (typeof val.u32 === "function") return val.u32();
-  } catch { /* skip */ }
-  return undefined;
-}
 
 function formatDate(date: Date, timezone: string): string {
   try {
