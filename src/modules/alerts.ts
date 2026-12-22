@@ -1,4 +1,5 @@
 import { CoralSwapClient } from '@/client';
+import { PRECISION } from '@/config';
 import {
   ValidationError,
   CoralSwapSDKError,
@@ -6,6 +7,7 @@ import {
   InvalidThresholdError,
 } from '@/errors';
 import { OracleModule } from './oracle';
+import { LiquidityModule } from './liquidity';
 import {
   AlertConfigLegacy,
   AlertStatusLegacy,
@@ -28,7 +30,9 @@ import {
   VolumeAlert,
   Alert,
   PriceAlertParams,
+  ILAlertParams,
   ThresholdPriceAlert,
+  ThresholdILAlert,
 } from '@/types/alerts';
 import {
   validateAddress,
@@ -43,6 +47,9 @@ const BPS = 10_000n;
 const DEFAULT_COOLDOWN_SECONDS = 900;
 const MAX_ALERTS_PER_USER = 50;
 const DEFAULT_FREQUENCY: AlertFrequency = 'interval';
+const MIN_IL_PERCENT = 0.1;
+const MAX_IL_PERCENT = 50;
+const DEFAULT_IL_CHECK_INTERVAL_MS = 60_000;
 
 export type AlertMetric =
   | 'reserve_ratio'
@@ -287,15 +294,18 @@ export class AlertsModule {
 export class AlertModule {
   private client: CoralSwapClient;
   private oracle: OracleModule;
+  private liquidity: LiquidityModule;
   private listeners: Map<string, Array<(event: AlertEvent) => void>> = new Map();
   private rules: Map<string, AlertInstance> = new Map();
   private alertsV2: Map<string, StoredAlertV2> = new Map();
   private thresholdPriceAlerts: Map<string, ThresholdPriceAlert> = new Map();
+  private thresholdILAlerts: Map<string, ThresholdILAlert> = new Map();
   private oracleAddress?: string;
 
   constructor(client: CoralSwapClient, oracleAddress?: string) {
     this.client = client;
     this.oracle = new OracleModule(client);
+    this.liquidity = new LiquidityModule(client);
     this.oracleAddress = oracleAddress;
   }
 
@@ -548,7 +558,12 @@ export class AlertModule {
     return id;
   }
 
-  async createILAlert(config: ILAlertConfig): Promise<string> {
+  async createILAlert(params: ILAlertParams | ILAlertConfig): Promise<string> {
+    if ('maxILPercent' in params) {
+      return this.createThresholdILAlert(params);
+    }
+
+    const config = params;
     this.validateILAlertConfig(config);
     const id = generateIdV2();
     this.alertsV2.set(id, {
@@ -1125,6 +1140,147 @@ export class AlertModule {
   }
 
   // ---------------------------------------------------------------------------
+  // Threshold-based impermanent-loss alerts
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Create a threshold-based impermanent-loss alert that triggers when the
+   * pair's impermanent loss exceeds a tolerable percentage.
+   *
+   * The loss is computed by {@link LiquidityModule.calculateIL} from the drift
+   * of the pair's price ratio. The reference price ratio is captured on the
+   * first evaluation, so the alert measures divergence from that point onward.
+   *
+   * @param params - IL alert parameters
+   * @returns The unique alert ID
+   * @throws {ValidationError} If `pairAddress` is invalid or `checkIntervalMs` is not a positive number
+   * @throws {InvalidThresholdError} If `maxILPercent` is outside the 0.1-50 range
+   */
+  private async createThresholdILAlert(params: ILAlertParams): Promise<string> {
+    validateAddress(params.pairAddress, 'pairAddress');
+
+    if (
+      typeof params.maxILPercent !== 'number' ||
+      Number.isNaN(params.maxILPercent) ||
+      params.maxILPercent < MIN_IL_PERCENT ||
+      params.maxILPercent > MAX_IL_PERCENT
+    ) {
+      throw new InvalidThresholdError('il', params.maxILPercent, MIN_IL_PERCENT, MAX_IL_PERCENT);
+    }
+
+    if (
+      params.checkIntervalMs !== undefined &&
+      (typeof params.checkIntervalMs !== 'number' ||
+        Number.isNaN(params.checkIntervalMs) ||
+        !Number.isFinite(params.checkIntervalMs) ||
+        params.checkIntervalMs <= 0)
+    ) {
+      throw new ValidationError('checkIntervalMs must be a positive number', {
+        checkIntervalMs: params.checkIntervalMs,
+      });
+    }
+
+    const id = `il_alert_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    const alert: ThresholdILAlert = {
+      id,
+      pairAddress: params.pairAddress,
+      maxILPercent: params.maxILPercent,
+      checkIntervalMs: params.checkIntervalMs ?? DEFAULT_IL_CHECK_INTERVAL_MS,
+      createdAt: Date.now(),
+      status: 'active',
+    };
+
+    this.thresholdILAlerts.set(id, alert);
+    return id;
+  }
+
+  /**
+   * Get all stored IL alerts for a specific pair address.
+   *
+   * Each returned alert carries `currentILPercent`, the impermanent loss
+   * observed by the most recent evaluation.
+   *
+   * @param address - Pair address to filter alerts by
+   * @returns Array of IL alerts watching that pair
+   */
+  async getILAlerts(address: string): Promise<ThresholdILAlert[]> {
+    validateAddress(address, 'address');
+
+    return Array.from(this.thresholdILAlerts.values())
+      .filter(alert => alert.pairAddress.toLowerCase() === address.toLowerCase());
+  }
+
+  /**
+   * Check all threshold IL alerts and trigger those whose impermanent loss
+   * exceeds the configured percentage.
+   *
+   * Each alert is evaluated at most once per its `checkIntervalMs` (60
+   * seconds by default). The loss is computed with
+   * {@link LiquidityModule.calculateIL} against the reference price ratio
+   * captured on the alert's first evaluation.
+   *
+   * @returns Array of triggered alert IDs
+   */
+  async checkILAlerts(): Promise<string[]> {
+    const triggered: string[] = [];
+    const now = Date.now();
+
+    for (const [id, alert] of this.thresholdILAlerts) {
+      if (
+        alert.lastCheckedAt !== undefined &&
+        now - alert.lastCheckedAt < alert.checkIntervalMs
+      ) {
+        continue;
+      }
+
+      try {
+        const currentPrice = await this.fetchPairPriceRatio(alert.pairAddress);
+        const referencePrice = alert.referencePrice ?? currentPrice;
+        const il = this.liquidity.calculateIL(referencePrice, currentPrice);
+
+        const updatedAlert: ThresholdILAlert = {
+          ...alert,
+          referencePrice,
+          currentILPercent: il.ilPercent,
+          lastCheckedAt: now,
+        };
+
+        if (alert.status === 'active' && il.ilPercent >= alert.maxILPercent) {
+          updatedAlert.status = 'triggered';
+          updatedAlert.lastTriggeredAt = now;
+          triggered.push(id);
+        }
+
+        this.thresholdILAlerts.set(id, updatedAlert);
+      } catch {
+        // Skip alerts whose pair cannot be read (e.g., empty reserves)
+        continue;
+      }
+    }
+
+    return triggered;
+  }
+
+  /**
+   * Fetch a pair's current price ratio from its live reserves.
+   *
+   * @param pairAddress - Pair contract address
+   * @returns Price of token1 in token0, scaled by `PRECISION.PRICE_SCALE`
+   * @throws {InsufficientLiquidityError} If the pool has no liquidity
+   */
+  private async fetchPairPriceRatio(pairAddress: string): Promise<bigint> {
+    const pair = this.client.pair(pairAddress);
+    const { reserve0, reserve1 } = await pair.getReserves();
+
+    if (reserve0 === 0n || reserve1 === 0n) {
+      throw new InsufficientLiquidityError('Pool has no liquidity');
+    }
+
+    return (reserve1 * PRECISION.PRICE_SCALE) / reserve0;
+  }
+
+  // ---------------------------------------------------------------------------
   // Private helpers for threshold price alerts
   // ---------------------------------------------------------------------------
 
@@ -1289,4 +1445,4 @@ function generateIdV2(): string {
 }
 
 // Re-export types for public API
-export type { PriceAlertParams, ThresholdPriceAlert } from '@/types/alerts';
+export type { PriceAlertParams, ThresholdPriceAlert, ILAlertParams, ThresholdILAlert } from '@/types/alerts';

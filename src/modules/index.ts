@@ -38,6 +38,8 @@ export type {
   UpdateAlertParams,
   PriceAlertParams,
   ThresholdPriceAlert,
+  ILAlertParams,
+  ThresholdILAlert,
 } from './alerts';
 export { LeaderboardModule } from './leaderboard';
 export type { LeaderboardEntry, LeaderboardOptions } from './leaderboard';

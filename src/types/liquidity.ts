@@ -117,3 +117,15 @@ export interface AddLiquidityQuote {
   /** Price of token B per token A (scaled) */
   priceBPerA: bigint;
 }
+
+/**
+ * Impermanent-loss computation result.
+ */
+export interface ImpermanentLossResult {
+  /** Current/reference price ratio, scaled by `PRECISION.PRICE_SCALE` */
+  priceRatio: bigint;
+  /** Impermanent loss in basis points (e.g., `46` for a 0.46% loss) */
+  ilBps: number;
+  /** Impermanent loss as a percentage (e.g., `0.46` for a 0.46% loss) */
+  ilPercent: number;
+}
