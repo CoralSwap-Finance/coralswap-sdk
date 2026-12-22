@@ -7,6 +7,7 @@ import {
   LiquidityResult,
   AddLiquidityQuote,
   RemoveLiquidityQuote,
+  ImpermanentLossResult,
 } from "@/types/liquidity";
 import { LPPosition } from "@/types/pool";
 import { GasEstimate } from "@/types/gas";
@@ -1076,4 +1077,87 @@ export class LiquidityModule {
     }
     return x;
   }
+
+  /**
+   * Calculate the impermanent loss between a reference and a current price.
+   *
+   * Delegates to the pure {@link calculateIL} helper so both the module
+   * instance and direct importers share one implementation.
+   *
+   * @param referencePrice - Price ratio when the LP position was entered
+   * @param currentPrice - Current price ratio of the same pair
+   * @returns The price ratio and the loss in bps and percent
+   * @example
+   * const il = await client.liquidity.calculateIL(entryPrice, currentPrice);
+   */
+  calculateIL(referencePrice: bigint, currentPrice: bigint): ImpermanentLossResult {
+    return calculateIL(referencePrice, currentPrice);
+  }
+}
+
+/** Square root of `PRECISION.PRICE_SCALE` (10^7), used to rescale sqrt ratios. */
+const PRICE_SCALE_SQRT = 10_000_000n;
+
+/**
+ * Compute the impermanent loss of an LP position from its price ratio drift.
+ *
+ * An LP always holds the constant-product composition `2*sqrt(r)/(1+r)` of the
+ * underlying tokens' value, where `r` is the current price ratio divided by the
+ * reference (entry) price ratio. The impermanent loss is the shortfall of that
+ * value against simply holding the tokens: `1 - 2*sqrt(r)/(1+r)`.
+ *
+ * All arithmetic is BigInt so the result does not lose precision for
+ * on-chain-scale inputs; prices may share any common scale because only their
+ * ratio is used.
+ *
+ * @param referencePrice - Price ratio when the position was entered (must be positive)
+ * @param currentPrice - Current price ratio (must be non-negative)
+ * @returns The scaled price ratio plus the loss in bps and percent
+ * @throws {ValidationError} If `referencePrice` is not positive or `currentPrice` is negative
+ */
+export function calculateIL(
+  referencePrice: bigint,
+  currentPrice: bigint,
+): ImpermanentLossResult {
+  if (referencePrice <= 0n) {
+    throw new ValidationError(
+      `referencePrice must be greater than 0, got ${referencePrice}`,
+      { referencePrice: referencePrice.toString() },
+    );
+  }
+  if (currentPrice < 0n) {
+    throw new ValidationError(
+      `currentPrice must be non-negative, got ${currentPrice}`,
+      { currentPrice: currentPrice.toString() },
+    );
+  }
+
+  const SCALE = PRECISION.PRICE_SCALE;
+  const priceRatio = (currentPrice * SCALE) / referencePrice;
+
+  // sqrt(priceRatio) approximates sqrt(r) * PRICE_SCALE_SQRT because
+  // priceRatio is r scaled by SCALE.
+  const sqrtRatio = sqrtBigInt(priceRatio);
+  const numerator = 2n * sqrtRatio * PRICE_SCALE_SQRT * PRECISION.BPS_DENOMINATOR;
+  const denominator = SCALE + priceRatio;
+
+  const holdValueBps = numerator / denominator;
+  const ilBps =
+    holdValueBps >= PRECISION.BPS_DENOMINATOR
+      ? 0
+      : Number(PRECISION.BPS_DENOMINATOR - holdValueBps);
+
+  return { priceRatio, ilBps, ilPercent: ilBps / 100 };
+}
+
+/** Integer square root used by {@link calculateIL}. */
+function sqrtBigInt(value: bigint): bigint {
+  if (value === 0n) return 0n;
+  let x = value;
+  let y = (x + 1n) / 2n;
+  while (y < x) {
+    x = y;
+    y = (x + value / x) / 2n;
+  }
+  return x;
 }

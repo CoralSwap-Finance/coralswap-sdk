@@ -184,3 +184,33 @@ export interface ThresholdPriceAlert {
   lastKnownPrice?: bigint;
   status: 'active' | 'triggered';
 }
+
+/**
+ * Parameters for creating an impermanent-loss threshold alert.
+ */
+export interface ILAlertParams {
+  /** Pair contract address whose price drift the alert monitors */
+  pairAddress: string;
+  /** Impermanent-loss tolerance in percent (between 0.1 and 50) */
+  maxILPercent: number;
+  /** Minimum time between two IL evaluations (defaults to 60 seconds) */
+  checkIntervalMs?: number;
+}
+
+/**
+ * Stored impermanent-loss alert with evaluation state.
+ */
+export interface ThresholdILAlert {
+  id: string;
+  pairAddress: string;
+  maxILPercent: number;
+  checkIntervalMs: number;
+  createdAt: number;
+  /** Pair price ratio captured on the first evaluation; IL is measured from here */
+  referencePrice?: bigint;
+  /** Most recent impermanent loss in percent, refreshed on every evaluation */
+  currentILPercent?: number;
+  lastCheckedAt?: number;
+  lastTriggeredAt?: number;
+  status: 'active' | 'triggered';
+}

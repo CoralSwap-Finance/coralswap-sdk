@@ -1,0 +1,16 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    // Examples are never emitted to dist — they are executed directly by ts-node.
+    "noEmit": true,
+    // composite requires declaration; noEmit takes precedence so no .d.ts files
+    // are written, but composite must be true for tsconfig references to work.
+    "composite": false,
+    // rootDir must span the whole repo when both src/ and examples/ are included.
+    "rootDir": "."
+  },
+  "include": [
+    "src/**/*",
+    "examples/**/*"
+  ]
+}

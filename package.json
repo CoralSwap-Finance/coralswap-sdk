@@ -51,6 +51,7 @@
     "load-test:report": "ts-node benchmarks/load-test.ts --output benchmarks/load-test-report.json",
     "check:changelog": "ts-node --transpile-only scripts/check-changelog.ts",
     "examples:signer": "ts-node examples/signer.ts",
+    "examples:portfolio-dashboard": "ts-node examples/portfolio-dashboard.ts",
     "examples:serialized-submission-bot": "ts-node examples/serialized-submission-bot.ts",
     "docs:errors": "ts-node scripts/generate-error-doc.ts"
   },
@@ -80,7 +81,7 @@
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",
-    "@types/node": "^26.6.5",
+    "@types/node": "^26.6.12",
     "@typescript-eslint/eslint-plugin": "^8.71.1",
     "@typescript-eslint/parser": "^8.68.0",
     "@typescript/native": "npm:typescript@^7.0.2",

@@ -1,0 +1,6 @@
+{
+  // Use the examples tsconfig for all files under examples/ so the editor
+  // picks up Node type definitions and resolves path/module/__dirname/process.
+  "typescript.tsdk": "node_modules/typescript/lib",
+  "typescript.enablePromptUseWorkspaceTsdk": true
+}
