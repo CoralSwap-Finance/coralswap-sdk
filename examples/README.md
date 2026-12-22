@@ -221,6 +221,32 @@ The bot dispatches `N` swap jobs concurrently to show the mutex in action: all j
 | `CORALSWAP_BOT_RETRY_BACKOFF_MS` | Base backoff between retries | `5000` |
 | `CORALSWAP_BOT_DRY_RUN` | Simulate jobs instead of submitting | `false` |
 
+### `portfolio-dashboard.ts` ← **New**
+
+**Run:** `npx ts-node examples/portfolio-dashboard.ts`
+
+Reference implementation for frontend builders wanting a complete portfolio view for a single Stellar address. The script walks the full flow — fetch portfolio → snapshot → compute PnL → score risk → look up leaderboard rank — and renders each stage as a readable console dashboard.
+
+**Sections rendered**
+
+| Section | Metrics shown |
+|---|---|
+| Positions table | per-pool LP position: pair address, both token addresses, token amounts (7 dp), USD value |
+| PnL summary | entry value (snapshot), current value, absolute PnL, percentage PnL |
+| Risk score | 0–100 composite score, risk label, HHI concentration index, weighted volatility, asset count |
+| Leaderboard rank | the address's rank among the top traders by 30-day volume |
+
+**Environment variables**
+
+| Variable | Description | Default |
+|---|---|---|
+| `CORALSWAP_PUBLIC_KEY` | Stellar address whose portfolio is displayed | — (required) |
+| `CORALSWAP_RPC_URL` | Soroban RPC endpoint | — (falls back to demo mode) |
+| `CORALSWAP_NETWORK` | `testnet` or `mainnet` | `testnet` |
+| `CORALSWAP_STABLE_ADDRESSES` | Comma-separated stablecoin addresses used for USD valuation | — (USD fields show `n/a`) |
+
+With `CORALSWAP_RPC_URL` unset the script runs in demo mode against a synthetic portfolio, so the output layout can be reviewed offline. Addresses with no LP positions render an explicit empty-state message rather than an error.
+
 ---
 
 ## Common environment variables
