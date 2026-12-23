@@ -99,6 +99,14 @@ export type { OptimalPath } from "@/modules/router";
 export type { TWAPObservation, TWAPResult, TraderRanking, GetTopTradersOptions, PortfolioModuleOptions } from "@/modules";
 export { MIN_TWAP_WINDOW_SECONDS, MAX_OBSERVATIONS } from "@/modules";
 export type { TreasuryModuleOptions, LeaderboardEntry, LeaderboardOptions } from "@/modules";
+export type {
+  TaxLot,
+  TaxLotSource,
+  CostBasis,
+  CostBasisDisposal,
+  CostBasisMethod,
+  CostBasisOptions,
+} from "@/modules";
 export type { ConcentrationRiskReport, PortfolioRiskReport } from "@/modules/risk-scoring";
 
 // Utilities

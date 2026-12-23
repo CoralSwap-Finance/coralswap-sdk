@@ -1,4 +1,5 @@
 import { CoralSwapClient } from "@/client";
+import { ValidationError } from "@/errors";
 import { fromSorobanAmount } from "@/utils/amounts";
 import { validateAddress } from "@/utils/validation";
 import { EventCursor, decodeEventTopic, MIN_START_LEDGER } from "@/utils/event-cursor";
@@ -37,15 +38,42 @@ export interface TaxReportRow {
   txHash: string;
 }
 
+/** Cost-basis accounting method for lot consumption on disposal. */
+export type CostBasisMethod = "fifo" | "lifo";
+
+/** Where an acquired tax lot came from. */
+export type TaxLotSource = "swap" | "lp-reward" | "staking-reward";
+
+/**
+ * An open (not yet fully disposed) acquisition lot of a token.
+ *
+ * `amount` is the raw stroop-denominated quantity still held from this lot.
+ * `costUSD` is the acquisition cost valued in the opposing swap leg — USD
+ * when the opposing token is a USD stablecoin. Reward lots (LP and staking
+ * rewards) carry a zero cost basis because Soroban has no native USD price
+ * feed to value them at receipt.
+ */
+export interface TaxLot {
+  acquiredAt: Date;
+  amount: bigint;
+  costUSD: number;
+  source: TaxLotSource;
+}
+
 /**
  * Cost basis for a token position using FIFO or LIFO accounting.
+ *
+ * `totalAmount` is the raw stroop-denominated quantity across all open lots.
+ * `totalCost` is the summed `costUSD` of those lots and `avgCostPerUnit` is
+ * `totalCost / totalAmount` expressed per one whole token unit.
  */
 export interface CostBasis {
   token: string;
-  totalQuantity: string;
-  totalCost: string;
-  averageCost: string;
-  method: "FIFO" | "LIFO";
+  method: CostBasisMethod;
+  totalCost: number;
+  totalAmount: bigint;
+  avgCostPerUnit: number;
+  lots: TaxLot[];
   disposals: CostBasisDisposal[];
 }
 
@@ -79,9 +107,7 @@ export interface CapitalGains {
 /**
  * Options for cost basis calculations.
  */
-export interface CostBasisOptions extends ExportOptions {
-  method?: "FIFO" | "LIFO";
-}
+export interface CostBasisOptions extends ExportOptions {}
 
 const CSV_HEADERS = [
   "Date",
@@ -262,111 +288,187 @@ export class TaxReportingModule {
   }
 
   /**
-   * Calculate cost basis for a token using FIFO or LIFO accounting method.
+   * Calculate per-position cost basis for a token using FIFO or LIFO accounting.
+   *
+   * Acquisitions are sourced from swap receipts (`source: 'swap'`),
+   * tokens returned by liquidity removals (`source: 'lp-reward'`) and
+   * staking reward claims (`source: 'staking-reward'`). Disposals consume
+   * open lots oldest-first for FIFO and newest-first for LIFO, including
+   * partial consumption of a lot.
+   *
+   * Cost values are expressed in the opposing swap leg — USD when the
+   * opposing token is a USD stablecoin. Reward lots carry a zero cost basis
+   * because Soroban exposes no native USD price feed (see `exportTradeHistory`
+   * for the same convention). Quantities are raw stroop-denominated bigints.
    *
    * @param address - Stellar account address
    * @param token - Token address to calculate cost basis for
-   * @param options - Cost basis options including method (FIFO or LIFO) and date range
-   * @returns Cost basis with all disposals and gains/losses
+   * @param method - Lot consumption method on disposal: 'fifo' or 'lifo'
+   * @param options - Optional date range and timezone filters
+   * @returns Cost basis with open lots, totals and per-disposal gain/loss
+   * @throws {ValidationError} If an address is invalid or the method is unknown
    */
   async getCostBasis(
     address: string,
     token: string,
+    method: CostBasisMethod = "fifo",
     options: CostBasisOptions = {},
   ): Promise<CostBasis> {
     validateAddress(address, "address");
     validateAddress(token, "token");
+    if (method !== "fifo" && method !== "lifo") {
+      throw new ValidationError(
+        `method must be 'fifo' or 'lifo', got '${String(method)}'`,
+        { method },
+      );
+    }
 
-    const { method = "FIFO", fromDate, toDate, timezone = "UTC" } = options;
+    const { fromDate, toDate, timezone = "UTC" } = options;
 
-    const history = await this.exportTradeHistory(address, {
-      format: "json",
-      fromDate,
-      toDate,
-      timezone,
-    });
+    const [history, rewardLots] = await Promise.all([
+      this.exportTradeHistory(address, {
+        format: "json",
+        fromDate,
+        toDate,
+        timezone,
+      }),
+      this.fetchStakingRewardLots(address, token),
+    ]);
 
     const rows = JSON.parse(history) as TaxReportRow[];
-    const purchases: Array<{
-      date: string;
-      quantity: bigint;
-      costStroops: bigint;
-      txHash: string;
-    }> = [];
-    const disposals: CostBasisDisposal[] = [];
 
-    let totalQuantity = 0n;
-    let totalCost = 0n;
+    // Build one chronological timeline of acquisitions and disposals so lot
+    // consumption reflects the real order in which events happened, not the
+    // order the RPC happened to return them in.
+    type TimelineEntry =
+      | { at: number; kind: "acquire"; lot: OpenLot }
+      | {
+          at: number;
+          kind: "dispose";
+          date: string;
+          quantity: bigint;
+          proceedsStroops: bigint;
+          txHash: string;
+        };
+
+    const timeline: TimelineEntry[] = [];
 
     for (const row of rows) {
-      if (row.type === "swap" && row.tokenOut === token) {
-        const amount = parseAmountToStroops(row.amountOut);
-        const costStroops = parseAmountToStroops(row.amountIn) + parseAmountToStroops(row.fee);
-        purchases.push({
-          date: row.date,
-          quantity: amount,
-          costStroops,
-          txHash: row.txHash,
-        });
-        totalQuantity += amount;
-        totalCost += costStroops;
-      } else if (row.type === "swap" && row.tokenIn === token) {
-        const disposalQty = parseAmountToStroops(row.amountIn);
-        const orderedPurchases = method === "FIFO" ? purchases : [...purchases].reverse();
-        let remainingDisposal = disposalQty;
-        let disposalCostBasis = 0n;
+      const acquiredAt = new Date(row.date);
+      const at = acquiredAt.getTime();
 
-        for (let i = 0; i < orderedPurchases.length && remainingDisposal > 0n; i++) {
-          const purchase = orderedPurchases[i];
-          if (purchase.quantity <= 0n) continue;
-
-          const qtyToTake = remainingDisposal > purchase.quantity ? purchase.quantity : remainingDisposal;
-          const lotCostBasis = (qtyToTake * purchase.costStroops) / purchase.quantity;
-
-          disposalCostBasis += lotCostBasis;
-          purchase.costStroops -= lotCostBasis;
-          purchase.quantity -= qtyToTake;
-          remainingDisposal -= qtyToTake;
-
-          if (purchase.quantity === 0n) {
-            if (method === "FIFO") {
-              purchases.shift();
-              i--;
-            } else {
-              purchases.pop();
-              i--;
-            }
+      if (row.type === "swap") {
+        if (row.tokenOut === token) {
+          const amount = parseAmountToStroops(row.amountOut);
+          if (amount > 0n) {
+            timeline.push({
+              at,
+              kind: "acquire",
+              lot: {
+                acquiredAt,
+                amount,
+                costStroops:
+                  parseAmountToStroops(row.amountIn) +
+                  parseAmountToStroops(row.fee),
+                source: "swap",
+              },
+            });
+          }
+        } else if (row.tokenIn === token) {
+          timeline.push({
+            at,
+            kind: "dispose",
+            date: row.date,
+            quantity: parseAmountToStroops(row.amountIn),
+            proceedsStroops: parseAmountToStroops(row.amountOut),
+            txHash: row.txHash,
+          });
+        }
+      } else if (row.type === "remove_liquidity") {
+        // Removing liquidity returns underlying tokens (withdrawn principal
+        // plus accrued LP rewards). Track both legs as zero-basis reward lots.
+        const legs: Array<[string, string]> = [
+          [row.tokenIn, row.amountIn],
+          [row.tokenOut, row.amountOut],
+        ];
+        for (const [rowToken, amountStr] of legs) {
+          if (rowToken !== token) continue;
+          const amount = parseAmountToStroops(amountStr);
+          if (amount > 0n) {
+            timeline.push({
+              at,
+              kind: "acquire",
+              lot: {
+                acquiredAt,
+                amount,
+                costStroops: 0n,
+                source: "lp-reward",
+              },
+            });
           }
         }
-
-        const costBasisStr = fromSorobanAmount(disposalCostBasis, TOKEN_DECIMALS);
-        const salePriceStroops = parseAmountToStroops(row.amountOut);
-        const salePriceStr = fromSorobanAmount(salePriceStroops, TOKEN_DECIMALS);
-        const gainStroops = salePriceStroops - disposalCostBasis;
-
-        disposals.push({
-          date: row.date,
-          quantity: fromSorobanAmount(disposalQty, TOKEN_DECIMALS),
-          costBasis: costBasisStr,
-          salePrice: salePriceStr,
-          gain: gainStroops > 0n ? fromSorobanAmount(gainStroops, TOKEN_DECIMALS) : "0.0000000",
-          loss: gainStroops < 0n ? fromSorobanAmount(-gainStroops, TOKEN_DECIMALS) : "0.0000000",
-          txHash: row.txHash,
-        });
-
-        totalQuantity -= disposalQty;
       }
     }
 
+    for (const lot of rewardLots) {
+      timeline.push({ at: lot.acquiredAt.getTime(), kind: "acquire", lot });
+    }
+
+    timeline.sort((a, b) => a.at - b.at);
+
+    const lots: OpenLot[] = [];
+    const disposals: CostBasisDisposal[] = [];
+
+    for (const entry of timeline) {
+      if (entry.kind === "acquire") {
+        lots.push(entry.lot);
+        continue;
+      }
+
+      // Any unmatched disposal remainder had its acquisition outside the
+      // history window (or arrived by transfer), so it carries no basis here.
+      const matchedCostStroops = consumeLots(lots, entry.quantity, method);
+      const gainStroops = entry.proceedsStroops - matchedCostStroops;
+
+      disposals.push({
+        date: entry.date,
+        quantity: fromSorobanAmount(entry.quantity, TOKEN_DECIMALS),
+        costBasis: fromSorobanAmount(matchedCostStroops, TOKEN_DECIMALS),
+        salePrice: fromSorobanAmount(entry.proceedsStroops, TOKEN_DECIMALS),
+        gain:
+          gainStroops > 0n
+            ? fromSorobanAmount(gainStroops, TOKEN_DECIMALS)
+            : "0.0000000",
+        loss:
+          gainStroops < 0n
+            ? fromSorobanAmount(-gainStroops, TOKEN_DECIMALS)
+            : "0.0000000",
+        txHash: entry.txHash,
+      });
+    }
+
+    let totalAmount = 0n;
+    let totalCostStroops = 0n;
+    for (const lot of lots) {
+      totalAmount += lot.amount;
+      totalCostStroops += lot.costStroops;
+    }
+
+    const totalCost = stroopsToHumanNumber(totalCostStroops);
+    const totalUnits = stroopsToHumanNumber(totalAmount);
+
     return {
       token,
-      totalQuantity: fromSorobanAmount(totalQuantity, TOKEN_DECIMALS),
-      totalCost: fromSorobanAmount(totalCost, TOKEN_DECIMALS),
-      averageCost:
-        totalQuantity > 0n
-          ? fromSorobanAmount(totalCost / totalQuantity, TOKEN_DECIMALS)
-          : "0.0000000",
       method,
+      totalCost,
+      totalAmount,
+      avgCostPerUnit: totalAmount > 0n ? totalCost / totalUnits : 0,
+      lots: lots.map((lot) => ({
+        acquiredAt: lot.acquiredAt,
+        amount: lot.amount,
+        costUSD: stroopsToHumanNumber(lot.costStroops),
+        source: lot.source,
+      })),
       disposals,
     };
   }
@@ -477,6 +579,60 @@ export class TaxReportingModule {
   }
 
   /**
+   * Fetch staking reward claims for a token as zero-basis acquisition lots.
+   *
+   * Reward claim events are recognised by the `claim_rewards` topic (the
+   * staking contract method StakingModule.claimRewards invokes). The decoder
+   * tolerates the field-name variants contracts use for the recipient, the
+   * rewarded token and the amount; events that name neither a recipient nor
+   * a reward token cannot be attributed to this address and are skipped.
+   */
+  private async fetchStakingRewardLots(
+    address: string,
+    token: string,
+  ): Promise<OpenLot[]> {
+    const currentLedger = await this.client.getCurrentLedger();
+    const startLedger = Math.max(MIN_START_LEDGER, currentLedger - DEFAULT_HISTORY_WINDOW);
+    const head: LedgerHead = {
+      ledger: currentLedger,
+      closeTime: Math.floor(Date.now() / 1000),
+    };
+
+    const events = await this.fetchEvents(startLedger, ["claim_rewards"]);
+    const lots: OpenLot[] = [];
+
+    for (const ev of events) {
+      const data = decodeMapEvent(ev.value);
+      if (!data) continue;
+
+      const recipient =
+        readAddress(data, "staker") ??
+        readAddress(data, "recipient") ??
+        readAddress(data, "claimer") ??
+        readAddress(data, "user");
+      if (recipient && recipient !== address) continue;
+
+      const rewardToken =
+        readAddress(data, "reward_token") ?? readAddress(data, "token");
+      if (rewardToken && rewardToken !== token) continue;
+      if (!recipient && !rewardToken) continue;
+
+      const amount =
+        readI128(data, "amount") ?? readI128(data, "rewards");
+      if (!amount || amount <= 0n) continue;
+
+      lots.push({
+        acquiredAt: new Date(eventDate(ev, head)),
+        amount,
+        costStroops: 0n,
+        source: "staking-reward",
+      });
+    }
+
+    return lots;
+  }
+
+  /**
    * Fetch contract events for the given topics through the shared EventCursor.
    *
    * The cursor encodes topics as base64 XDR ScVals and keeps the ledger cursor
@@ -506,6 +662,56 @@ interface RawEvent {
   txHash?: string;
   ledgerClosedAt?: string | number;
   ledger?: number;
+}
+
+/** Internal open lot: amounts and costs stay in stroop-denominated bigints. */
+interface OpenLot {
+  acquiredAt: Date;
+  amount: bigint;
+  costStroops: bigint;
+  source: TaxLotSource;
+}
+
+/**
+ * Consume `quantity` from open lots oldest-first (FIFO) or newest-first
+ * (LIFO), partially consuming a lot when the disposal spans it. Returns the
+ * matched cost basis in stroops of the opposing leg.
+ */
+function consumeLots(
+  lots: OpenLot[],
+  quantity: bigint,
+  method: CostBasisMethod,
+): bigint {
+  let remaining = quantity;
+  let matchedCost = 0n;
+
+  while (remaining > 0n && lots.length > 0) {
+    const index = method === "fifo" ? 0 : lots.length - 1;
+    const lot = lots[index];
+    if (lot.amount <= 0n) {
+      lots.splice(index, 1);
+      continue;
+    }
+
+    const take = remaining > lot.amount ? lot.amount : remaining;
+    const costTake = (lot.costStroops * take) / lot.amount;
+
+    lot.costStroops -= costTake;
+    lot.amount -= take;
+    matchedCost += costTake;
+    remaining -= take;
+
+    if (lot.amount === 0n) {
+      lots.splice(index, 1);
+    }
+  }
+
+  return matchedCost;
+}
+
+/** Convert a stroop-denominated bigint to a human-unit number. */
+function stroopsToHumanNumber(stroops: bigint): number {
+  return Number(stroops) / 10 ** TOKEN_DECIMALS;
 }
 
 /**
