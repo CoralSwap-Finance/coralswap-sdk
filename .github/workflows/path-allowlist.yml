@@ -57,9 +57,11 @@ jobs:
             "tests/**/*.ts"
             "tests/**/*.tsx"
             "benchmarks/**/*.ts"
+            "examples/**/*.json"
             "examples/**/*.ts"
             "examples/**/*.js"
             "examples/**/*.mjs"
+            ".vscode/**"
             "scripts/**/*.mjs"
             "scripts/**/*.js"
             "scripts/**/*.ts"
@@ -112,6 +114,7 @@ jobs:
             "scratch*"
           )
 
+          # Enable ** for recursive glob matching inside [[ == ]] pattern tests.
           shopt -s extglob globstar nullglob
 
           failed=0
@@ -119,28 +122,24 @@ jobs:
             # 1. Check the deny list first.
             denied=false
             for deny in "${DENY_PATTERNS[@]}"; do
-              # shellcheck disable=SC2254
-              case "$file" in
-                $deny)
-                  echo "::error file=${file}::Path '${file}' matches the deny list pattern '${deny}' and is not permitted."
-                  denied=true
-                  failed=1
-                  break
-                  ;;
-              esac
+              if [[ "$file" == $deny ]]; then
+                echo "::error file=${file}::Path '${file}' matches the deny list pattern '${deny}' and is not permitted."
+                denied=true
+                failed=1
+                break
+              fi
             done
             [ "$denied" = "true" ] && continue
 
             # 2. Check if it matches any allowlist pattern.
+            # [[ $file == $pattern ]] honours ** as a recursive segment when
+            # globstar is enabled, unlike case/esac which does not.
             allowed=false
             for pattern in "${ALLOWED_PATTERNS[@]}"; do
-              # shellcheck disable=SC2254
-              case "$file" in
-                $pattern)
-                  allowed=true
-                  break
-                  ;;
-              esac
+              if [[ "$file" == $pattern ]]; then
+                allowed=true
+                break
+              fi
             done
 
             if [ "$allowed" = "false" ]; then

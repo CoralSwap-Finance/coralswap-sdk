@@ -1,0 +1,16 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    // Examples are run directly by ts-node and never compiled to dist/.
+    "noEmit": true,
+    // rootDir must include both src/ and examples/ since we extend the root
+    // tsconfig (which has paths pointing into src/) but compile files in examples/.
+    "rootDir": "..",
+    // Suppress declaration output — not needed for runnable scripts.
+    "declaration": false,
+    "declarationMap": false
+  },
+  "include": [
+    "./**/*"
+  ]
+}
