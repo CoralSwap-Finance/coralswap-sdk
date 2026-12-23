@@ -13,6 +13,7 @@ const TEST_SECRET =
 const USER = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 const TOKEN_A = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
 const TOKEN_B = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4";
+const TOKEN_C = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
 const TX_HASH = "abc123txhash";
 
 // ---------------------------------------------------------------------------
@@ -100,6 +101,27 @@ function makeLiquidityEvent(opts: {
       ],
     },
     txHash: opts.txHash ?? TX_HASH,
+    ledgerClosedAt: opts.ledgerClosedAt ?? new Date(1_700_000_000_000).toISOString(),
+  };
+}
+
+function makeRewardEvent(opts: {
+  staker?: string;
+  rewardToken?: string;
+  amount?: bigint;
+  txHash?: string;
+  ledgerClosedAt?: string;
+}): Record<string, unknown> {
+  return {
+    topic: [xdr.ScVal.scvSymbol("claim_rewards")],
+    value: {
+      map: () => [
+        { key: makeSym("staker"), val: makeAddr(opts.staker ?? USER) },
+        { key: makeSym("reward_token"), val: makeAddr(opts.rewardToken ?? TOKEN_B) },
+        { key: makeSym("amount"), val: makeI128(opts.amount ?? 7_000_000n) },
+      ],
+    },
+    txHash: opts.txHash ?? "tx-reward",
     ledgerClosedAt: opts.ledgerClosedAt ?? new Date(1_700_000_000_000).toISOString(),
   };
 }
@@ -444,45 +466,207 @@ describe("TaxReportingModule.getCostBasis()", () => {
 
   afterEach(() => jest.restoreAllMocks());
 
-  it("calculates cost basis for a token using FIFO method", async () => {
-    const swapEv1 = makeSwapEvent({
+  it("tracks swap acquisitions as FIFO lots with cost from the opposing leg", async () => {
+    const buyEv = makeSwapEvent({
       sender: USER,
       tokenIn: TOKEN_A,
       tokenOut: TOKEN_B,
-      amountIn: 10_000_000n,
-      amountOut: 5_000_000n,
-      feeBps: 30,
+      amountIn: 10_000_000n, // 1.0 TOKEN_A paid...
+      amountOut: 5_000_000n, // ...for 0.5 TOKEN_B
+      feeBps: 30, // fee 0.003 -> total cost 1.003
     });
-    const swapEv2 = makeSwapEvent({
+
+    jest.spyOn(client.server, "getEvents").mockImplementation(async (req) => {
+      const topic = requestedTopic(req);
+      return mockEventsResponse(topic === "swap" ? [buyEv] : []);
+    });
+
+    const basis = await tax.getCostBasis(USER, TOKEN_B, "fifo");
+    expect(basis.token).toBe(TOKEN_B);
+    expect(basis.method).toBe("fifo");
+    expect(basis.lots).toHaveLength(1);
+
+    const lot = basis.lots[0];
+    expect(lot.source).toBe("swap");
+    expect(lot.amount).toBe(5_000_000n);
+    expect(lot.costUSD).toBeCloseTo(1.003, 7);
+    expect(lot.acquiredAt).toBeInstanceOf(Date);
+
+    expect(basis.totalAmount).toBe(5_000_000n);
+    expect(basis.totalCost).toBeCloseTo(1.003, 7);
+    expect(basis.avgCostPerUnit).toBeCloseTo(1.003 / 0.5, 7);
+    expect(basis.disposals).toEqual([]);
+  });
+
+  it("produces different FIFO and LIFO results when prices vary", async () => {
+    const buyCheap = makeSwapEvent({
       sender: USER,
       tokenIn: TOKEN_A,
       tokenOut: TOKEN_B,
-      amountIn: 20_000_000n,
+      amountIn: 10_000_000n, // 1.0 A for 1.0 B
       amountOut: 10_000_000n,
-      feeBps: 30,
-      txHash: "tx-2",
-      ledgerClosedAt: new Date(1_700_000_000_000 + 86_400_000).toISOString(),
+      feeBps: 0,
+      txHash: "tx-buy-1",
+    });
+    const buyExpensive = makeSwapEvent({
+      sender: USER,
+      tokenIn: TOKEN_A,
+      tokenOut: TOKEN_B,
+      amountIn: 20_000_000n, // 2.0 A for 1.0 B
+      amountOut: 10_000_000n,
+      feeBps: 0,
+      txHash: "tx-buy-2",
+      ledgerClosedAt: new Date(1_700_000_000_000 + 3_600_000).toISOString(),
+    });
+    const sellHalf = makeSwapEvent({
+      sender: USER,
+      tokenIn: TOKEN_B,
+      tokenOut: TOKEN_A,
+      amountIn: 5_000_000n, // dispose 0.5 B for 1.0 A
+      amountOut: 10_000_000n,
+      feeBps: 0,
+      txHash: "tx-sell",
+      ledgerClosedAt: new Date(1_700_000_000_000 + 7_200_000).toISOString(),
     });
 
     jest.spyOn(client.server, "getEvents").mockImplementation(async (req) => {
       const topic = requestedTopic(req);
       return mockEventsResponse(
-        topic === "swap"
-          ? [swapEv1, swapEv2]
-          : topic === "add_liquidity"
-            ? []
-            : []
+        topic === "swap" ? [buyCheap, buyExpensive, sellHalf] : []
       );
     });
 
-    const basis = await tax.getCostBasis(USER, TOKEN_B, { method: "FIFO" });
-    expect(basis.token).toBe(TOKEN_B);
-    expect(basis.method).toBe("FIFO");
-    expect(basis.disposals).toEqual([]);
+    const fifo = await tax.getCostBasis(USER, TOKEN_B, "fifo");
+    const lifo = await tax.getCostBasis(USER, TOKEN_B, "lifo");
+
+    // Both methods hold the same remaining quantity...
+    expect(fifo.totalAmount).toBe(15_000_000n);
+    expect(lifo.totalAmount).toBe(15_000_000n);
+
+    // ...but FIFO draws the disposal from the cheap lot, LIFO from the
+    // expensive one, so remaining cost and average unit cost differ.
+    expect(fifo.totalCost).toBeCloseTo(2.5, 7);
+    expect(lifo.totalCost).toBeCloseTo(2.0, 7);
+    expect(fifo.avgCostPerUnit).toBeCloseTo(2.5 / 1.5, 7);
+    expect(lifo.avgCostPerUnit).toBeCloseTo(2.0 / 1.5, 7);
+
+    expect(fifo.disposals[0].gain).toBe("0.5000000"); // 1.0 - 0.5 matched cost
+    expect(lifo.disposals[0].gain).toBe("0.0000000"); // 1.0 - 1.0 matched cost
   });
 
-  it("handles partial disposal with FIFO accounting", async () => {
-    const purchaseEv = makeSwapEvent({
+  it("tracks LP-reward acquisitions from remove_liquidity events", async () => {
+    const removeEv = makeLiquidityEvent({
+      type: "remove_liquidity",
+      provider: USER,
+      tokenA: TOKEN_B,
+      tokenB: TOKEN_A,
+      amountA: 4_000_000n, // 0.4 TOKEN_B returned
+      amountB: 8_000_000n,
+    });
+
+    jest.spyOn(client.server, "getEvents").mockImplementation(async (req) => {
+      const topic = requestedTopic(req);
+      return mockEventsResponse(topic === "remove_liquidity" ? [removeEv] : []);
+    });
+
+    const basis = await tax.getCostBasis(USER, TOKEN_B, "fifo");
+    expect(basis.lots).toHaveLength(1);
+    expect(basis.lots[0].source).toBe("lp-reward");
+    expect(basis.lots[0].amount).toBe(4_000_000n);
+    expect(basis.lots[0].costUSD).toBe(0);
+    expect(basis.totalAmount).toBe(4_000_000n);
+    expect(basis.totalCost).toBe(0);
+  });
+
+  it("tracks staking-reward acquisitions from claim_rewards events", async () => {
+    const rewardEv = makeRewardEvent({
+      staker: USER,
+      rewardToken: TOKEN_B,
+      amount: 7_000_000n, // 0.7 TOKEN_B claimed
+    });
+
+    jest.spyOn(client.server, "getEvents").mockImplementation(async (req) => {
+      const topic = requestedTopic(req);
+      return mockEventsResponse(topic === "claim_rewards" ? [rewardEv] : []);
+    });
+
+    const basis = await tax.getCostBasis(USER, TOKEN_B, "fifo");
+    expect(basis.lots).toHaveLength(1);
+    expect(basis.lots[0].source).toBe("staking-reward");
+    expect(basis.lots[0].amount).toBe(7_000_000n);
+    expect(basis.lots[0].costUSD).toBe(0);
+    expect(basis.totalAmount).toBe(7_000_000n);
+  });
+
+  it("mixes swap and reward acquisitions in the same position", async () => {
+    const buyEv = makeSwapEvent({
+      sender: USER,
+      tokenIn: TOKEN_A,
+      tokenOut: TOKEN_B,
+      amountIn: 10_000_000n,
+      amountOut: 5_000_000n,
+      feeBps: 0,
+    });
+    const rewardEv = makeRewardEvent({
+      staker: USER,
+      rewardToken: TOKEN_B,
+      amount: 7_000_000n,
+    });
+
+    jest.spyOn(client.server, "getEvents").mockImplementation(async (req) => {
+      const topic = requestedTopic(req);
+      if (topic === "swap") return mockEventsResponse([buyEv]);
+      if (topic === "claim_rewards") return mockEventsResponse([rewardEv]);
+      return mockEventsResponse([]);
+    });
+
+    const basis = await tax.getCostBasis(USER, TOKEN_B, "fifo");
+    expect(basis.lots.map((lot) => lot.source).sort()).toEqual([
+      "staking-reward",
+      "swap",
+    ]);
+    expect(basis.totalAmount).toBe(12_000_000n);
+  });
+
+  it("handles partial disposals by splitting a lot", async () => {
+    const buyEv = makeSwapEvent({
+      sender: USER,
+      tokenIn: TOKEN_A,
+      tokenOut: TOKEN_B,
+      amountIn: 10_000_000n, // 1.0 A for 0.5 B
+      amountOut: 5_000_000n,
+      feeBps: 0,
+    });
+    const partialSellEv = makeSwapEvent({
+      sender: USER,
+      tokenIn: TOKEN_B,
+      tokenOut: TOKEN_A,
+      amountIn: 2_000_000n, // dispose 0.2 of the 0.5 B lot
+      amountOut: 5_000_000n, // for 0.5 A
+      feeBps: 0,
+      txHash: "tx-partial",
+      ledgerClosedAt: new Date(1_700_000_000_000 + 86_400_000).toISOString(),
+    });
+
+    jest.spyOn(client.server, "getEvents").mockImplementation(async (req) => {
+      const topic = requestedTopic(req);
+      return mockEventsResponse(topic === "swap" ? [buyEv, partialSellEv] : []);
+    });
+
+    const basis = await tax.getCostBasis(USER, TOKEN_B, "fifo");
+    expect(basis.lots).toHaveLength(1);
+    expect(basis.lots[0].amount).toBe(3_000_000n); // 0.5 - 0.2 = 0.3 remaining
+    expect(basis.lots[0].costUSD).toBeCloseTo(0.6, 7); // 1.0 * 0.3 / 0.5
+    expect(basis.totalAmount).toBe(3_000_000n);
+
+    expect(basis.disposals).toHaveLength(1);
+    expect(basis.disposals[0].quantity).toBe("0.2000000");
+    expect(basis.disposals[0].costBasis).toBe("0.4000000");
+    expect(basis.disposals[0].gain).toBe("0.1000000");
+  });
+
+  it("returns empty lots for tokens never acquired", async () => {
+    const swapEv = makeSwapEvent({
       sender: USER,
       tokenIn: TOKEN_A,
       tokenOut: TOKEN_B,
@@ -490,30 +674,35 @@ describe("TaxReportingModule.getCostBasis()", () => {
       amountOut: 5_000_000n,
       feeBps: 30,
     });
-    const disposalEv = makeSwapEvent({
-      sender: USER,
-      tokenIn: TOKEN_B,
-      tokenOut: TOKEN_A,
-      amountIn: 2_000_000n,
-      amountOut: 4_000_000n,
-      feeBps: 30,
-      txHash: "tx-disposal",
-      ledgerClosedAt: new Date(1_700_000_000_000 + 86_400_000).toISOString(),
-    });
 
     jest.spyOn(client.server, "getEvents").mockImplementation(async (req) => {
       const topic = requestedTopic(req);
-      return mockEventsResponse(topic === "swap" ? [purchaseEv, disposalEv] : []);
+      return mockEventsResponse(topic === "swap" ? [swapEv] : []);
     });
 
-    const basis = await tax.getCostBasis(USER, TOKEN_B, { method: "FIFO" });
-    expect(basis.disposals.length).toBeGreaterThan(0);
-    expect(basis.disposals[0].quantity).toBe("0.2000000");
+    // TOKEN_C never appears as an acquisition in the address's history.
+    const basis = await tax.getCostBasis(USER, TOKEN_C, "fifo");
+    expect(basis.token).toBe(TOKEN_C);
+    expect(basis.lots).toEqual([]);
+    expect(basis.totalAmount).toBe(0n);
+    expect(basis.totalCost).toBe(0);
+    expect(basis.avgCostPerUnit).toBe(0);
+    expect(basis.disposals).toEqual([]);
+  });
+
+  it("throws ValidationError for an unknown method", async () => {
+    jest
+      .spyOn(client.server, "getEvents")
+      .mockResolvedValue(mockEventsResponse([]));
+
+    await expect(
+      tax.getCostBasis(USER, TOKEN_B, "hifo" as unknown as "fifo"),
+    ).rejects.toThrow();
   });
 
   it("throws ValidationError for invalid token address", async () => {
     await expect(
-      tax.getCostBasis(USER, "INVALID_TOKEN", { method: "FIFO" })
+      tax.getCostBasis(USER, "INVALID_TOKEN", "fifo")
     ).rejects.toThrow();
   });
 });

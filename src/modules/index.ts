@@ -43,6 +43,14 @@ export { LeaderboardModule } from './leaderboard';
 export type { LeaderboardEntry, LeaderboardOptions } from './leaderboard';
 export type { TraderRanking, GetTopTradersOptions } from './leaderboard';
 export { TaxReportingModule } from './tax-reporting';
+export type {
+  TaxLot,
+  TaxLotSource,
+  CostBasis,
+  CostBasisDisposal,
+  CostBasisMethod,
+  CostBasisOptions,
+} from './tax-reporting';
 export { GovernanceModule } from './governance';
 export { DCAModule } from './dca';
 export { LimitOrderModule } from './limit-orders';
