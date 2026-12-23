@@ -27,6 +27,8 @@
 - Zod schemas for position entries (`EnrichedLPPositionSchema`, `PositionMathSchema`, `PositionSummarySchema`, exported from `@/schemas`) with a malformed/valid fixture suite (`tests/positions-schema.test.ts`): missing or empty fields, wrong primitive types, `NaN`/infinite/out-of-range `share`, fractional/negative/out-of-ceiling `feeBps`, non-bigint stroops, and summary-level failures — each pinned to a `ValidationError` naming the offending field
 
 ### Changed
+- Re-baselined the bundle-size budget from 229 KiB to 256 KiB: the trusted-pair registry and RPC filter helpers are now reachable from every event-derived report path, and the pre-existing baseline had already outgrown the old cap
+- `EventCursor.scanPages()` exposes one RPC page at a time so `getSwapHistory()` can apply every filter and its `limit` *after* decoding, then stop paging only when the limit is filled or the ledger range is exhausted (#883)
 - Governance module validates `createProposal` and `castVote` inputs with zod schemas (`CreateProposalInputSchema`, `CastVoteInputSchema`), replacing the hand-written guards while keeping `ValidationError` as the thrown type (#488)
 - `MonitoringModule.getSystemMetrics(period)` validates `period` through the shared `MonitoringPeriodSchema` (zod) via `validateWithSchema`, replacing the hand-written check; the error is still a `ValidationError` (#493)
 - `EventCursor` continues a multi-page scan from the previous page's cursor (paging token) instead of `lastLedger + 1`, so events beyond the page limit inside a single ledger are no longer skipped; continuation requests carry the cursor and no ledger range, as Soroban RPC requires (#657)
